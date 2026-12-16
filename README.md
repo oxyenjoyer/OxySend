@@ -35,9 +35,11 @@ MAIL_FROM="OxySend <your-verified-sender@example.com>"
 MAX_TOTAL_MB=500
 DIRECT_ATTACH_MB=15
 LINK_TTL_HOURS=24
+DAILY_EMAIL_LIMIT=250
+MAX_STORAGE_MB=4096
 ```
 
-When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx).
+When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). Health monitoring is available at `GET /api/health`.
 
 ## Before deploying publicly (Storage reminder)
 

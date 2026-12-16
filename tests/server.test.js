@@ -343,3 +343,152 @@ test('Multi-file download batch exposes zipUrl and streams a valid ZIP from GET 
     await ctx.close();
   }
 });
+
+test('GET /api/health returns quota and storage status with security headers', async () => {
+  const ctx = await startTestServer({
+    dailyEmailLimit: 250,
+    maxStorageMb: 4096,
+  });
+
+  try {
+    const res = await fetch(`${ctx.baseUrl}/api/health`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.equal(res.headers.get('x-powered-by'), null);
+
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.dailyEmailLimit, 250);
+    assert.equal(body.dailyEmailRemaining, 250);
+    assert.equal(body.maxStorageMb, 4096);
+    assert.equal(typeof body.storageUsedMb, 'number');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Global daily email quota blocks sends past limit and ignores failed sends', async () => {
+  let shouldFail = true;
+  const ctx = await startTestServer({
+    dailyEmailLimit: 2,
+    sendEmail: async () => {
+      if (shouldFail) throw new Error('Transient SMTP failure');
+      return { messageId: 'ok-id', mode: 'smtp', previewUrl: null };
+    },
+  });
+
+  try {
+    // 1. Failed send must NOT consume daily quota
+    const failForm = new FormData();
+    failForm.append('to', 'a@example.com, b@example.com');
+    failForm.append('files', new Blob(['hi'], { type: 'text/plain' }), 'hi.txt');
+    const failRes = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: failForm });
+    assert.equal(failRes.status, 502);
+
+    let health = await (await fetch(`${ctx.baseUrl}/api/health`)).json();
+    assert.equal(health.dailyEmailRemaining, 2);
+
+    // 2. Successful send to 2 recipients uses remaining 2 quota
+    shouldFail = false;
+    const okForm = new FormData();
+    okForm.append('to', 'a@example.com, b@example.com');
+    okForm.append('files', new Blob(['hi'], { type: 'text/plain' }), 'hi.txt');
+    const okRes = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: okForm });
+    assert.equal(okRes.status, 200);
+
+    health = await (await fetch(`${ctx.baseUrl}/api/health`)).json();
+    assert.equal(health.dailyEmailRemaining, 0);
+
+    // 3. Next send is blocked with 429
+    const blockedForm = new FormData();
+    blockedForm.append('to', 'c@example.com');
+    blockedForm.append('files', new Blob(['hi'], { type: 'text/plain' }), 'hi.txt');
+    const blockedRes = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: blockedForm });
+    assert.equal(blockedRes.status, 429);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Storage cap rejects uploads exceeding maxStorageMb with 507 and cleans up tmp', async () => {
+  const ctx = await startTestServer({
+    maxTotalMb: 1,
+    maxStorageMb: 0.002, // ~2097 bytes total disk cap
+  });
+
+  try {
+    const firstForm = new FormData();
+    firstForm.append('file', new Blob(['a'.repeat(1500)], { type: 'text/plain' }), 'first.txt');
+    const res1 = await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: firstForm });
+    assert.equal(res1.status, 200);
+
+    const secondForm = new FormData();
+    secondForm.append('file', new Blob(['b'.repeat(1500)], { type: 'text/plain' }), 'second.txt');
+    const res2 = await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: secondForm });
+    assert.equal(res2.status, 507);
+
+    const tmpEntries = await fsp.readdir(ctx.storage.tmpDir);
+    assert.equal(tmpEntries.length, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Retry safety preserves staged files when link-email delivery fails and deduplicates uploadIds', async () => {
+  let attempt = 0;
+  let capturedFiles = [];
+  const ctx = await startTestServer({
+    directAttachMb: 0.0005, // force download link
+    sendEmail: async (payload) => {
+      attempt += 1;
+      if (attempt === 1) throw new Error('SMTP temporary glitch');
+      capturedFiles = payload.files;
+      return { messageId: 'retry-ok', mode: 'smtp', previewUrl: null };
+    },
+  });
+
+  try {
+    const upForm = new FormData();
+    upForm.append('file', new Blob(['z'.repeat(1200)], { type: 'text/plain' }), 'bundle.txt');
+    const upRes = await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: upForm });
+    const up = await upRes.json();
+
+    // First send fails -> staged file must survive so user can retry immediately
+    const failRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: 'user@sub.company.io',
+        uploadIds: [up.id, up.id], // duplicate IDs should also be deduplicated
+      }),
+    });
+    assert.equal(failRes.status, 502);
+    const failedBatches = await fsp.readdir(ctx.storage.batchesDir);
+    assert.equal(failedBatches.length, 0);
+
+    // Retry with same uploadId succeeds
+    const retryRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: 'user@sub.company.io',
+        uploadIds: [up.id, up.id],
+      }),
+    });
+    assert.equal(retryRes.status, 200);
+    const retryBody = await retryRes.json();
+    assert.equal(retryBody.fileCount, 1);
+    assert.equal(capturedFiles.length, 1);
+
+    // After success, staged dir is cleaned and batch exists for downloads
+    const stagedRemaining = await fsp.readdir(ctx.storage.stagedDir);
+    assert.equal(stagedRemaining.length, 0);
+
+    const dlRes = await fetch(`${ctx.baseUrl}${retryBody.downloadUrl.replace(ctx.baseUrl, '')}/files/1`);
+    assert.equal(dlRes.status, 200);
+    assert.equal(await dlRes.text(), 'z'.repeat(1200));
+  } finally {
+    await ctx.close();
+  }
+});

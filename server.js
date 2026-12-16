@@ -15,6 +15,7 @@ const {
   sendEmail,
 } = require('./src/mailer');
 const { createStorage } = require('./src/storage');
+const { createDailyQuota } = require('./src/quota');
 
 const MAX_FILES = 20;
 const MAX_RECIPIENTS = 10;
@@ -22,6 +23,12 @@ const MAX_RECIPIENTS = 10;
 function readPositiveNumber(envName, fallback) {
   const parsed = Number(process.env[envName]);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function readNonNegativeNumber(envName, fallback) {
+  if (process.env[envName] === undefined || process.env[envName] === '') return fallback;
+  const parsed = Number(process.env[envName]);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function getBaseUrl(req) {
@@ -34,30 +41,48 @@ function getBaseUrl(req) {
 
 function createApp(options = {}) {
   const app = express();
+  app.disable('x-powered-by');
   if (process.env.TRUST_PROXY === 'true' || options.trustProxy) {
     app.set('trust proxy', 1);
   }
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
 
   const maxTotalMb = options.maxTotalMb ?? readPositiveNumber('MAX_TOTAL_MB', 500);
   const directAttachMb = options.directAttachMb ?? readPositiveNumber('DIRECT_ATTACH_MB', 15);
   const linkTtlHours = options.linkTtlHours ?? readPositiveNumber('LINK_TTL_HOURS', 24);
   const maxFiles = options.maxFiles ?? MAX_FILES;
   const maxRecipients = options.maxRecipients ?? MAX_RECIPIENTS;
+  const dailyEmailLimit = options.dailyEmailLimit ?? readNonNegativeNumber('DAILY_EMAIL_LIMIT', 250);
+  const maxStorageMb = options.maxStorageMb ?? readNonNegativeNumber('MAX_STORAGE_MB', 4096);
 
   const maxTotalBytes = Math.floor(maxTotalMb * 1024 * 1024);
   const directAttachBytes = Math.floor(directAttachMb * 1024 * 1024);
+  const maxStorageBytes = maxStorageMb > 0 ? Math.floor(maxStorageMb * 1024 * 1024) : 0;
 
   const storageDir = options.storageDir || path.join(__dirname, 'storage');
   const storage = createStorage(storageDir);
+  const quota = createDailyQuota(storageDir, dailyEmailLimit);
   const emailSender = options.sendEmail || sendEmail;
 
   const upload = multer({
     storage: multer.diskStorage({
       destination: (_req, _file, cb) => cb(null, storage.tmpDir),
-      filename: (_req, file, cb) => {
+      filename: (req, file, cb) => {
         const prefix = crypto.randomBytes(8).toString('hex');
         const ext = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
-        cb(null, `${prefix}${ext}`);
+        const filename = `${prefix}${ext}`;
+        if (!Array.isArray(req._pendingTempPaths)) {
+          req._pendingTempPaths = [];
+        }
+        req._pendingTempPaths.push(path.join(storage.tmpDir, filename));
+        cb(null, filename);
       },
     }),
     limits: {
@@ -66,6 +91,18 @@ function createApp(options = {}) {
       fieldSize: 512 * 1024,
     },
   });
+
+  function cleanupPendingTempPaths(req) {
+    const paths = Array.isArray(req._pendingTempPaths) ? req._pendingTempPaths : [];
+    req._pendingTempPaths = [];
+    return storage.removeTempFiles(paths.map((filePath) => ({ path: filePath })));
+  }
+
+  async function hasStorageCapacity(incomingBytes = 0) {
+    if (!(maxStorageBytes > 0)) return true;
+    const usedBytes = await storage.getStorageUsageBytes();
+    return usedBytes + incomingBytes <= maxStorageBytes;
+  }
 
   const sendLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -102,10 +139,52 @@ function createApp(options = {}) {
     });
   });
 
+  app.get('/api/health', async (_req, res) => {
+    try {
+      const [usedBytes, quotaStatus] = await Promise.all([
+        storage.getStorageUsageBytes(),
+        quota.getStatus(),
+      ]);
+      res.json({
+        ok: true,
+        mode: hasSmtpConfig() ? 'smtp' : 'preview',
+        storageUsedMb: Number((usedBytes / (1024 * 1024)).toFixed(2)),
+        maxStorageMb,
+        dailyEmailLimit: quotaStatus.limit,
+        dailyEmailRemaining: quotaStatus.remaining,
+      });
+    } catch (err) {
+      console.error('Health check error:', err);
+      res.status(500).json({ ok: false });
+    }
+  });
+
   // Pre-upload a single file immediately when selected/dropped in the UI.
-  app.post('/api/uploads', uploadLimiter, (req, res) => {
+  app.post('/api/uploads', uploadLimiter, async (req, res) => {
+    const contentLength = Number(req.headers['content-length'] || 0);
+    const hasCapacityBefore = await hasStorageCapacity(
+      Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0
+    );
+    if (!hasCapacityBefore) {
+      return res.status(507).json({
+        error: 'Server storage is currently full. Please try again later.',
+      });
+    }
+
+    let aborted = false;
+    req.on('aborted', () => {
+      aborted = true;
+      cleanupPendingTempPaths(req).catch(() => {});
+    });
+
     upload.single('file')(req, res, async (uploadErr) => {
+      if (aborted) {
+        await cleanupPendingTempPaths(req);
+        return;
+      }
+
       if (uploadErr) {
+        await cleanupPendingTempPaths(req);
         if (req.file) await storage.removeTempFiles([req.file]);
         if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
           return res.status(413).json({
@@ -119,6 +198,14 @@ function createApp(options = {}) {
 
       if (!req.file) {
         return res.status(400).json({ error: 'No file provided.' });
+      }
+
+      // Note: req.file is already written inside tmpDir, so check current total usage without double-counting it.
+      if (!(await hasStorageCapacity(0))) {
+        await storage.removeTempFiles([req.file]);
+        return res.status(507).json({
+          error: 'Server storage is currently full. Please try again later.',
+        });
       }
 
       try {
@@ -182,7 +269,7 @@ function createApp(options = {}) {
       if (!isMultipart) {
         const rawIds = req.body?.uploadIds;
         if (Array.isArray(rawIds)) {
-          stagedIds = rawIds.map((id) => String(id || '').trim()).filter(Boolean);
+          stagedIds = [...new Set(rawIds.map((id) => String(id || '').trim()).filter(Boolean))];
         }
         if (stagedIds.length > maxFiles) {
           return res.status(400).json({
@@ -208,17 +295,30 @@ function createApp(options = {}) {
         });
       }
 
+      const quotaCheck = await quota.canSend(recipients.length);
+      if (!quotaCheck.allowed) {
+        if (isMultipart) await storage.removeTempFiles(multipartFiles);
+        return res.status(429).json({
+          error: 'Daily email limit reached. Please try again tomorrow.',
+        });
+      }
+
       const useLink = totalBytes > directAttachBytes || hasBlockedAttachmentExt(files);
 
       if (useLink) {
+        if (isMultipart && !(await hasStorageCapacity(0))) {
+          await storage.removeTempFiles(multipartFiles);
+          return res.status(507).json({
+            error: 'Server storage is currently full. Please try again later.',
+          });
+        }
+
         const batch = await storage.saveBatch({
           files,
           subject,
           ttlHours: linkTtlHours,
+          preserveSource: !isMultipart && stagedIds.length > 0,
         });
-        if (stagedIds.length > 0) {
-          await storage.deleteStagedFiles(stagedIds);
-        }
         const downloadUrl = `${getBaseUrl(req)}/d/${batch.token}`;
 
         try {
@@ -230,6 +330,11 @@ function createApp(options = {}) {
             downloadUrl,
             expiresAt: batch.expiresAt,
           });
+
+          await quota.recordSend(recipients.length);
+          if (stagedIds.length > 0) {
+            await storage.deleteStagedFiles(stagedIds);
+          }
 
           return res.json({
             ok: true,
@@ -257,6 +362,7 @@ function createApp(options = {}) {
           files,
         });
 
+        await quota.recordSend(recipients.length);
         if (stagedIds.length > 0) {
           await storage.deleteStagedFiles(stagedIds);
         }
@@ -294,9 +400,21 @@ function createApp(options = {}) {
 
   app.post('/api/send', sendLimiter, (req, res) => {
     if (req.is('multipart/form-data')) {
+      let aborted = false;
+      req.on('aborted', () => {
+        aborted = true;
+        cleanupPendingTempPaths(req).catch(() => {});
+      });
+
       upload.array('files', maxFiles)(req, res, async (uploadErr) => {
         const files = Array.isArray(req.files) ? req.files : [];
+        if (aborted) {
+          await cleanupPendingTempPaths(req);
+          await storage.removeTempFiles(files);
+          return;
+        }
         if (uploadErr) {
+          await cleanupPendingTempPaths(req);
           await storage.removeTempFiles(files);
           if (uploadErr instanceof multer.MulterError) {
             if (uploadErr.code === 'LIMIT_FILE_SIZE') {
@@ -449,6 +567,7 @@ function createApp(options = {}) {
   });
 
   app.locals.storage = storage;
+  app.locals.quota = quota;
   return app;
 }
 

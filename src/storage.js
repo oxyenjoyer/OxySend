@@ -148,7 +148,15 @@ function createStorage(baseDir) {
     return results;
   }
 
-  async function saveBatch({ files, subject, ttlHours = 24 }) {
+  async function linkOrCopyFile(src, dest) {
+    try {
+      await fsp.link(src, dest);
+    } catch {
+      await fsp.copyFile(src, dest);
+    }
+  }
+
+  async function saveBatch({ files, subject, ttlHours = 24, preserveSource = false }) {
     const token = crypto.randomBytes(16).toString('hex');
     const batchDir = path.join(batchesDir, token);
     const filesDir = path.join(batchDir, 'files');
@@ -164,7 +172,11 @@ function createStorage(baseDir) {
         const fileId = `${i + 1}`;
         const storedName = `${fileId}-${sanitizeFilename(file.originalname)}`;
         const destPath = path.join(filesDir, storedName);
-        await moveFile(file.path, destPath);
+        if (preserveSource) {
+          await linkOrCopyFile(file.path, destPath);
+        } else {
+          await moveFile(file.path, destPath);
+        }
         savedFiles.push({
           id: fileId,
           originalname: file.originalname,
@@ -289,6 +301,36 @@ function createStorage(baseDir) {
     return { removedBatches, removedStaged, removedTmpFiles };
   }
 
+  async function getDirectoryBytes(dirPath) {
+    let total = 0;
+    try {
+      const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          total += await getDirectoryBytes(fullPath);
+        } else if (entry.isFile()) {
+          const stat = await fsp.stat(fullPath).catch(() => null);
+          if (stat) total += stat.size;
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        console.warn(`Error measuring ${dirPath}:`, err.message);
+      }
+    }
+    return total;
+  }
+
+  async function getStorageUsageBytes() {
+    const [tmpBytes, stagedBytes, batchesBytes] = await Promise.all([
+      getDirectoryBytes(tmpDir),
+      getDirectoryBytes(stagedDir),
+      getDirectoryBytes(batchesDir),
+    ]);
+    return tmpBytes + stagedBytes + batchesBytes;
+  }
+
   return {
     rootDir,
     tmpDir,
@@ -305,6 +347,7 @@ function createStorage(baseDir) {
     getBatch,
     resolveBatchFilePath,
     cleanupExpiredBatches,
+    getStorageUsageBytes,
   };
 }
 
