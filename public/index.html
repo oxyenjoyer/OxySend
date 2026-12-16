@@ -6,19 +6,14 @@
   <title>OxySend — Send files to any email</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <main class="page">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M22 2L11 13" />
-            <path d="M22 2L15 22L11 13L2 9L22 2Z" />
-          </svg>
-        </span>
+        <span class="brand-mark" aria-hidden="true">:P</span>
         <span class="brand-name">OxySend</span>
       </div>
       <span id="modeBadge" class="mode-badge" hidden>Test preview mode</span>
@@ -27,24 +22,31 @@
     <section class="card" aria-label="Send files by email">
       <div class="card-head">
         <h1>Send files to any email</h1>
-        <p>No account or setup needed on your end. Drop your files, enter an address, and send.</p>
+        <p>No account or setup needed on your end. Drop your files, enter one or more addresses, and send.</p>
       </div>
 
       <form id="sendForm" class="form" novalidate>
-        <!-- Option 1: Recipient email -->
+        <!-- Option 1: Recipient email(s) -->
         <div class="field-group">
-          <label for="toEmail" class="field-label">
-            <span class="step-num">1</span>
-            <span>Recipient email</span>
-          </label>
-          <input
-            id="toEmail"
-            name="to"
-            type="email"
-            autocomplete="email"
-            placeholder="someone@example.com"
-            required
-          >
+          <div class="field-label-row">
+            <label for="toEmailInput" class="field-label">
+              <span class="step-num">1</span>
+              <span>Recipient email(s)</span>
+            </label>
+            <span id="recipientCount" class="field-hint">Any domain, comma or Enter to add</span>
+          </div>
+          <div id="recipientBox" class="recipient-box">
+            <div id="recipientChips" class="recipient-chips"></div>
+            <input
+              id="toEmailInput"
+              type="text"
+              inputmode="email"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="name@company.com, team@mail.uni.edu"
+            >
+          </div>
         </div>
 
         <!-- Option 2: Title & message -->
@@ -78,7 +80,7 @@
               <span class="step-num">3</span>
               <span>Files to send</span>
             </label>
-            <span id="sizeSummary" class="size-summary">0 B / 20 MB</span>
+            <span id="sizeSummary" class="size-summary">0 B / 500 MB</span>
           </div>
 
           <div
@@ -97,20 +99,14 @@
               </svg>
             </div>
             <p class="dropzone-title">Drop files here or <span class="browse-link">browse</span></p>
-            <p id="dropzoneHint" class="dropzone-hint">Up to 10 files, 20 MB total</p>
+            <p id="dropzoneHint" class="dropzone-hint">Up to 20 files, 500 MB total</p>
           </div>
 
+          <p id="deliveryModeNote" class="delivery-note" hidden></p>
           <ul id="fileList" class="file-list" hidden></ul>
         </div>
 
         <div id="errorBox" class="alert alert-error" role="alert" hidden></div>
-
-        <div id="progressWrap" class="progress-wrap" hidden>
-          <div class="progress-track">
-            <div id="progressBar" class="progress-bar"></div>
-          </div>
-          <span id="progressText" class="progress-text">Uploading... 0%</span>
-        </div>
 
         <button id="submitBtn" type="submit" class="submit-btn">
           Send email
@@ -125,12 +121,22 @@
         </div>
         <h2>Email sent</h2>
         <p id="successDetail" class="success-detail"></p>
+
+        <div id="downloadLinkBox" class="preview-box" hidden>
+          <p id="downloadLinkExpiry">24-hour download link included in the email:</p>
+          <div class="link-row">
+            <a id="downloadLinkAnchor" class="preview-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+            <button id="copyLinkBtn" type="button" class="copy-btn">Copy</button>
+          </div>
+        </div>
+
         <div id="previewBox" class="preview-box" hidden>
           <p>SMTP is not configured yet, so this was sent to a temporary test inbox.</p>
           <a id="previewLink" class="preview-link" href="#" target="_blank" rel="noopener noreferrer">
             Open email preview
           </a>
         </div>
+
         <button id="sendAnotherBtn" type="button" class="secondary-btn">
           Send more files
         </button>

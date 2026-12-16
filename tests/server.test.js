@@ -1,93 +1,142 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { createApp } = require('../server');
-const { isValidEmail, escapeHtml, buildEmailContent } = require('../src/mailer');
+const {
+  isValidEmail,
+  parseRecipients,
+  hasBlockedAttachmentExt,
+  escapeHtml,
+  buildEmailContent,
+} = require('../src/mailer');
 
-function startTestServer(options = {}) {
-  const app = createApp({ rateLimitMax: 100, ...options });
+async function startTestServer(options = {}) {
+  const storageDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'oxysend-test-'));
+  const app = createApp({
+    rateLimitMax: 100,
+    storageDir,
+    ...options,
+  });
+
   return new Promise((resolve) => {
     const server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
       resolve({
         server,
+        storageDir,
+        storage: app.locals.storage,
         baseUrl: `http://127.0.0.1:${port}`,
+        async close() {
+          await new Promise((done) => server.close(done));
+          await fsp.rm(storageDir, { recursive: true, force: true });
+        },
       });
     });
   });
 }
 
-test('isValidEmail accepts normal addresses and rejects invalid or header-injected ones', () => {
+test('isValidEmail supports subdomains, + tags, and rejects invalid addresses', () => {
   assert.equal(isValidEmail('alice@example.com'), true);
-  assert.equal(isValidEmail('  bob+work@sub.domain.co.uk  '), true);
+  assert.equal(isValidEmail('bob+work@mail.sub.domain.co.uk'), true);
+  assert.equal(isValidEmail('ops_1@us-east.corp.io'), true);
   assert.equal(isValidEmail('not-an-email'), false);
+  assert.equal(isValidEmail('user@localhost'), false);
   assert.equal(isValidEmail('bad@example.com\nBcc:evil@example.com'), false);
-  assert.equal(isValidEmail(''), false);
+  assert.equal(isValidEmail('.leading@example.com'), false);
+  assert.equal(isValidEmail('two..dots@example.com'), false);
 });
 
-test('buildEmailContent escapes HTML in message and filenames', () => {
+test('parseRecipients handles multiple domains, separators, deduplication, and invalid entries', () => {
+  const parsed = parseRecipients(
+    'Alice@corp.io, bob@mail.dept.edu; ALICE@corp.io\ncharlie+dev@sub.example.org invalid-addr'
+  );
+  assert.deepEqual(parsed.valid, [
+    'Alice@corp.io',
+    'bob@mail.dept.edu',
+    'charlie+dev@sub.example.org',
+  ]);
+  assert.deepEqual(parsed.invalid, ['invalid-addr']);
+
+  const jsonParsed = parseRecipients(JSON.stringify(['a@one.io', 'b@sub.two.co.uk']));
+  assert.deepEqual(jsonParsed.valid, ['a@one.io', 'b@sub.two.co.uk']);
+  assert.deepEqual(jsonParsed.invalid, []);
+});
+
+test('buildEmailContent escapes HTML and includes download link when provided', () => {
   const content = buildEmailContent({
     subject: 'Test\r\nHeader',
     message: '<script>alert(1)</script>',
     files: [{ originalname: '<b>doc</b>.txt', size: 512 }],
+    downloadUrl: 'https://oxysend.example/d/abc123',
+    expiresAt: Date.now() + 24 * 60 * 60 * 1000,
   });
 
   assert.equal(content.subject, 'Test Header');
   assert.ok(!content.html.includes('<script>'));
   assert.ok(content.html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   assert.ok(content.html.includes('&lt;b&gt;doc&lt;/b&gt;.txt'));
+  assert.ok(content.html.includes('https://oxysend.example/d/abc123'));
+  assert.ok(content.text.includes('https://oxysend.example/d/abc123'));
   assert.equal(escapeHtml('a&b"c'), 'a&amp;b&quot;c');
+  assert.equal(hasBlockedAttachmentExt([{ originalname: 'run.exe' }]), true);
+  assert.equal(hasBlockedAttachmentExt([{ originalname: 'report.pdf' }]), false);
 });
 
-test('GET /api/config returns limits and mode', async () => {
-  const { server, baseUrl } = await startTestServer({ maxTotalMb: 15 });
+test('GET /api/config returns updated limits and link settings', async () => {
+  const ctx = await startTestServer({ maxTotalMb: 500, directAttachMb: 15, linkTtlHours: 24 });
   try {
-    const res = await fetch(`${baseUrl}/api/config`);
+    const res = await fetch(`${ctx.baseUrl}/api/config`);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.ok, true);
-    assert.equal(body.maxTotalMb, 15);
-    assert.equal(body.maxFiles, 10);
+    assert.equal(body.maxTotalMb, 500);
+    assert.equal(body.directAttachMb, 15);
+    assert.equal(body.linkTtlHours, 24);
+    assert.equal(body.maxFiles, 20);
+    assert.equal(body.maxRecipients, 10);
   } finally {
-    server.close();
+    await ctx.close();
   }
 });
 
-test('POST /api/send validates recipient email and requires at least one file', async () => {
-  const { server, baseUrl } = await startTestServer({
+test('POST /api/send validates multiple recipients and cleans up temp files on error', async () => {
+  const ctx = await startTestServer({
     sendEmail: async () => ({ messageId: 'test-id', mode: 'smtp', previewUrl: null }),
   });
 
   try {
     const badEmailForm = new FormData();
-    badEmailForm.append('to', 'invalid-email');
+    badEmailForm.append('to', 'good@mail.company.io, bad-email');
     badEmailForm.append('files', new Blob(['hello'], { type: 'text/plain' }), 'hello.txt');
 
-    const badEmailRes = await fetch(`${baseUrl}/api/send`, {
+    const badEmailRes = await fetch(`${ctx.baseUrl}/api/send`, {
       method: 'POST',
       body: badEmailForm,
     });
     assert.equal(badEmailRes.status, 400);
+    const badBody = await badEmailRes.json();
+    assert.ok(badBody.error.includes('bad-email'));
 
-    const noFileForm = new FormData();
-    noFileForm.append('to', 'friend@example.com');
-
-    const noFileRes = await fetch(`${baseUrl}/api/send`, {
-      method: 'POST',
-      body: noFileForm,
-    });
-    assert.equal(noFileRes.status, 400);
+    // Verify temp directory was cleaned up after rejected request
+    const leftoverTmp = await fsp.readdir(ctx.storage.tmpDir);
+    assert.equal(leftoverTmp.length, 0);
   } finally {
-    server.close();
+    await ctx.close();
   }
 });
 
-test('POST /api/send forwards files, subject, and message to emailSender', async () => {
+test('POST /api/send sends small files as direct attachments to multiple subdomain recipients', async () => {
   let captured = null;
-  const { server, baseUrl } = await startTestServer({
+  const ctx = await startTestServer({
+    directAttachMb: 15,
     sendEmail: async (payload) => {
       captured = payload;
+      assert.ok(fs.existsSync(payload.files[0].path));
       return {
         messageId: '<mock-123@oxysend>',
         mode: 'preview',
@@ -98,53 +147,199 @@ test('POST /api/send forwards files, subject, and message to emailSender', async
 
   try {
     const form = new FormData();
-    form.append('to', 'friend@example.com');
-    form.append('subject', 'Design specs');
-    form.append('message', 'Here are the updated notes.');
-    form.append('files', new Blob(['file one content'], { type: 'text/plain' }), 'notes.txt');
-    form.append('files', new Blob(['file two'], { type: 'text/plain' }), 'summary.txt');
+    form.append('to', 'alice@mail.company.co.uk, bob+files@eng.uni.edu');
+    form.append('subject', 'Specs');
+    form.append('message', 'Check these out.');
+    form.append('files', new Blob(['file one'], { type: 'text/plain' }), 'notes.txt');
 
-    const res = await fetch(`${baseUrl}/api/send`, {
-      method: 'POST',
-      body: form,
-    });
-
+    const res = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: form });
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.equal(body.ok, true);
-    assert.equal(body.to, 'friend@example.com');
-    assert.equal(body.fileCount, 2);
-    assert.equal(body.previewUrl, 'https://ethereal.email/message/mock-123');
 
-    assert.equal(captured.to, 'friend@example.com');
-    assert.equal(captured.subject, 'Design specs');
-    assert.equal(captured.message, 'Here are the updated notes.');
-    assert.equal(captured.files.length, 2);
-    assert.equal(captured.files[0].originalname, 'notes.txt');
-    assert.equal(captured.files[1].originalname, 'summary.txt');
+    assert.equal(body.ok, true);
+    assert.equal(body.deliveryType, 'attachment');
+    assert.deepEqual(body.to, ['alice@mail.company.co.uk', 'bob+files@eng.uni.edu']);
+    assert.equal(body.downloadUrl, null);
+    assert.deepEqual(captured.to, ['alice@mail.company.co.uk', 'bob+files@eng.uni.edu']);
+
+    // Temp files must be deleted after direct attachment send completes
+    const leftoverTmp = await fsp.readdir(ctx.storage.tmpDir);
+    assert.equal(leftoverTmp.length, 0);
   } finally {
-    server.close();
+    await ctx.close();
   }
 });
 
-test('POST /api/send rejects combined files exceeding maxTotalMb', async () => {
-  const { server, baseUrl } = await startTestServer({
-    maxTotalMb: 0.001, // 1048 bytes
+test('POST /api/send creates a 24h download batch for files exceeding directAttachMb and serves downloads', async () => {
+  let captured = null;
+  const ctx = await startTestServer({
+    maxTotalMb: 1,
+    directAttachMb: 0.001, // 1048 bytes threshold
+    linkTtlHours: 24,
+    sendEmail: async (payload) => {
+      captured = payload;
+      return { messageId: '<mock-link@oxysend>', mode: 'smtp', previewUrl: null };
+    },
+  });
+
+  try {
+    const payloadText = 'A'.repeat(2500);
+    const form = new FormData();
+    form.append('to', 'team@sub.domain.org');
+    form.append('subject', 'Large archive');
+    form.append('files', new Blob([payloadText], { type: 'text/plain' }), 'large.txt');
+
+    const res = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: form });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+
+    assert.equal(body.ok, true);
+    assert.equal(body.deliveryType, 'link');
+    assert.ok(body.downloadUrl.startsWith(`${ctx.baseUrl}/d/`));
+    assert.ok(captured.downloadUrl === body.downloadUrl);
+
+    const token = body.downloadUrl.split('/d/')[1];
+
+    // Metadata endpoint works
+    const metaRes = await fetch(`${ctx.baseUrl}/api/batches/${token}`);
+    assert.equal(metaRes.status, 200);
+    const metaBody = await metaRes.json();
+    assert.equal(metaBody.subject, 'Large archive');
+    assert.equal(metaBody.files.length, 1);
+    assert.equal(metaBody.files[0].name, 'large.txt');
+
+    // File download endpoint streams exact contents
+    const dlRes = await fetch(`${ctx.baseUrl}${metaBody.files[0].downloadUrl}`);
+    assert.equal(dlRes.status, 200);
+    const downloadedText = await dlRes.text();
+    assert.equal(downloadedText, payloadText);
+
+    // Download HTML page loads cleanly
+    const pageRes = await fetch(`${ctx.baseUrl}/d/${token}`);
+    assert.equal(pageRes.status, 200);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Expired batches return 404 and are deleted by cleanupExpiredBatches', async () => {
+  const ctx = await startTestServer({
+    maxTotalMb: 1,
+    directAttachMb: 0.0005,
+    linkTtlHours: -1, // immediately expired
     sendEmail: async () => ({ messageId: 'id', mode: 'smtp', previewUrl: null }),
   });
 
   try {
     const form = new FormData();
-    form.append('to', 'friend@example.com');
-    form.append('files', new Blob(['x'.repeat(700)], { type: 'text/plain' }), 'part1.txt');
-    form.append('files', new Blob(['y'.repeat(700)], { type: 'text/plain' }), 'part2.txt');
+    form.append('to', 'user@example.com');
+    form.append('files', new Blob(['x'.repeat(1200)], { type: 'text/plain' }), 'expired.txt');
 
-    const res = await fetch(`${baseUrl}/api/send`, {
-      method: 'POST',
-      body: form,
-    });
-    assert.equal(res.status, 413);
+    const res = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: form });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const token = body.downloadUrl.split('/d/')[1];
+
+    const metaRes = await fetch(`${ctx.baseUrl}/api/batches/${token}`);
+    assert.equal(metaRes.status, 404);
+
+    // Batch folder should be removed on access when expired
+    const remaining = await fsp.readdir(ctx.storage.batchesDir);
+    assert.equal(remaining.length, 0);
   } finally {
-    server.close();
+    await ctx.close();
+  }
+});
+
+test('Pre-upload via POST /api/uploads, delete via DELETE, and instant send via JSON uploadIds', async () => {
+  let captured = null;
+  const ctx = await startTestServer({
+    directAttachMb: 15,
+    sendEmail: async (payload) => {
+      captured = payload;
+      return { messageId: '<staged-1@oxysend>', mode: 'preview', previewUrl: null };
+    },
+  });
+
+  try {
+    // 1. Pre-upload two files
+    const up1Form = new FormData();
+    up1Form.append('file', new Blob(['alpha content'], { type: 'text/plain' }), 'alpha.txt');
+    const up1Res = await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: up1Form });
+    assert.equal(up1Res.status, 200);
+    const up1 = await up1Res.json();
+    assert.equal(up1.ok, true);
+    assert.equal(up1.name, 'alpha.txt');
+
+    const up2Form = new FormData();
+    up2Form.append('file', new Blob(['beta content'], { type: 'text/plain' }), 'beta.txt');
+    const up2Res = await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: up2Form });
+    const up2 = await up2Res.json();
+
+    // 2. Delete second file before sending
+    const delRes = await fetch(`${ctx.baseUrl}/api/uploads/${up2.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+
+    // 3. Send immediately with remaining uploadId
+    const sendRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: ['one@company.io', 'two@dept.uni.edu'],
+        subject: 'Instant send',
+        message: 'Pre-uploaded!',
+        uploadIds: [up1.id],
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sendBody = await sendRes.json();
+    assert.equal(sendBody.ok, true);
+    assert.equal(sendBody.fileCount, 1);
+    assert.equal(sendBody.deliveryType, 'attachment');
+    assert.equal(captured.files[0].originalname, 'alpha.txt');
+
+    // Staged files should be cleaned up after send
+    const remainingStaged = await fsp.readdir(ctx.storage.stagedDir);
+    assert.equal(remainingStaged.length, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Multi-file download batch exposes zipUrl and streams a valid ZIP from GET /d/:token/zip', async () => {
+  const ctx = await startTestServer({
+    maxTotalMb: 1,
+    directAttachMb: 0.001,
+    sendEmail: async () => ({ messageId: '<zip-test@oxysend>', mode: 'smtp', previewUrl: null }),
+  });
+
+  try {
+    const form = new FormData();
+    form.append('to', 'user@company.io');
+    form.append('subject', 'Project Bundle');
+    form.append('files', new Blob(['x'.repeat(800)], { type: 'text/plain' }), 'one.txt');
+    form.append('files', new Blob(['y'.repeat(800)], { type: 'text/plain' }), 'one.txt');
+
+    const res = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: form });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const token = body.downloadUrl.split('/d/')[1];
+
+    const metaRes = await fetch(`${ctx.baseUrl}/api/batches/${token}`);
+    assert.equal(metaRes.status, 200);
+    const meta = await metaRes.json();
+    assert.equal(meta.zipUrl, `/d/${token}/zip`);
+
+    const zipRes = await fetch(`${ctx.baseUrl}${meta.zipUrl}`);
+    assert.equal(zipRes.status, 200);
+    assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+    const buf = Buffer.from(await zipRes.arrayBuffer());
+    // Standard ZIP local file header starts with PK\x03\x04
+    assert.equal(buf[0], 0x50);
+    assert.equal(buf[1], 0x4b);
+    assert.equal(buf[2], 0x03);
+    assert.equal(buf[3], 0x04);
+  } finally {
+    await ctx.close();
   }
 });

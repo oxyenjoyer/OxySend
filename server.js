@@ -1,28 +1,67 @@
 require('dotenv').config();
 
-const path = require('path');
+const crypto = require('node:crypto');
+const path = require('node:path');
 const express = require('express');
 const multer = require('multer');
+const { ZipArchive } = require('archiver');
 const rateLimit = require('express-rate-limit');
-const { isValidEmail, hasSmtpConfig, sendEmail } = require('./src/mailer');
+const {
+  parseRecipients,
+  hasBlockedAttachmentExt,
+  hasSmtpConfig,
+  verifySmtpConnection,
+  formatMailerError,
+  sendEmail,
+} = require('./src/mailer');
+const { createStorage } = require('./src/storage');
 
-const MAX_FILES = 10;
+const MAX_FILES = 20;
+const MAX_RECIPIENTS = 10;
 
-function getMaxTotalMb() {
-  const parsed = Number(process.env.MAX_TOTAL_MB);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 20;
+function readPositiveNumber(envName, fallback) {
+  const parsed = Number(process.env[envName]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function getBaseUrl(req) {
+  if (process.env.BASE_URL) {
+    return process.env.BASE_URL.replace(/\/+$/, '');
+  }
+  const host = req.get('host');
+  return `${req.protocol}://${host}`;
 }
 
 function createApp(options = {}) {
   const app = express();
-  const maxTotalMb = options.maxTotalMb ?? getMaxTotalMb();
+  if (process.env.TRUST_PROXY === 'true' || options.trustProxy) {
+    app.set('trust proxy', 1);
+  }
+
+  const maxTotalMb = options.maxTotalMb ?? readPositiveNumber('MAX_TOTAL_MB', 500);
+  const directAttachMb = options.directAttachMb ?? readPositiveNumber('DIRECT_ATTACH_MB', 15);
+  const linkTtlHours = options.linkTtlHours ?? readPositiveNumber('LINK_TTL_HOURS', 24);
+  const maxFiles = options.maxFiles ?? MAX_FILES;
+  const maxRecipients = options.maxRecipients ?? MAX_RECIPIENTS;
+
   const maxTotalBytes = Math.floor(maxTotalMb * 1024 * 1024);
+  const directAttachBytes = Math.floor(directAttachMb * 1024 * 1024);
+
+  const storageDir = options.storageDir || path.join(__dirname, 'storage');
+  const storage = createStorage(storageDir);
   const emailSender = options.sendEmail || sendEmail;
 
   const upload = multer({
-    storage: multer.memoryStorage(),
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, storage.tmpDir),
+      filename: (_req, file, cb) => {
+        const prefix = crypto.randomBytes(8).toString('hex');
+        const ext = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
+        cb(null, `${prefix}${ext}`);
+      },
+    }),
     limits: {
-      files: MAX_FILES,
+      files: maxFiles,
       fileSize: maxTotalBytes,
       fieldSize: 512 * 1024,
     },
@@ -38,6 +77,17 @@ function createApp(options = {}) {
     },
   });
 
+  const uploadLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: options.uploadRateLimitMax ?? 150,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      error: 'Too many file uploads from this IP. Please wait a few minutes and try again.',
+    },
+  });
+
+  app.use(express.json({ limit: '512kb' }));
   app.use(express.static(path.join(__dirname, 'public')));
 
   app.get('/api/config', (_req, res) => {
@@ -45,39 +95,103 @@ function createApp(options = {}) {
       ok: true,
       mode: hasSmtpConfig() ? 'smtp' : 'preview',
       maxTotalMb,
-      maxFiles: MAX_FILES,
+      directAttachMb,
+      linkTtlHours,
+      maxFiles,
+      maxRecipients,
     });
   });
 
-  app.post('/api/send', sendLimiter, (req, res) => {
-    upload.array('files', MAX_FILES)(req, res, async (uploadErr) => {
+  // Pre-upload a single file immediately when selected/dropped in the UI.
+  app.post('/api/uploads', uploadLimiter, (req, res) => {
+    upload.single('file')(req, res, async (uploadErr) => {
       if (uploadErr) {
-        if (uploadErr instanceof multer.MulterError) {
-          if (uploadErr.code === 'LIMIT_FILE_SIZE') {
-            return res.status(413).json({
-              error: `Files exceed the ${maxTotalMb} MB attachment limit.`,
-            });
-          }
-          if (uploadErr.code === 'LIMIT_FILE_COUNT' || uploadErr.code === 'LIMIT_UNEXPECTED_FILE') {
-            return res.status(400).json({
-              error: `You can attach up to ${MAX_FILES} files per email.`,
-            });
-          }
+        if (req.file) await storage.removeTempFiles([req.file]);
+        if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
+          return res.status(413).json({
+            error: `File exceeds the ${maxTotalMb} MB upload limit.`,
+          });
         }
         return res.status(400).json({
-          error: uploadErr.message || 'Could not process uploaded files.',
+          error: uploadErr.message || 'Could not process uploaded file.',
         });
       }
 
-      const to = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file provided.' });
+      }
+
+      try {
+        const staged = await storage.saveStagedFile(req.file);
+        return res.json({
+          ok: true,
+          id: staged.id,
+          name: staged.originalname,
+          size: staged.size,
+        });
+      } catch (err) {
+        await storage.removeTempFiles([req.file]);
+        console.error('Failed to stage file:', err);
+        return res.status(500).json({ error: 'Could not save uploaded file.' });
+      }
+    });
+  });
+
+  app.delete('/api/uploads/:id', async (req, res) => {
+    try {
+      await storage.deleteStagedFile(req.params.id);
+      return res.json({ ok: true });
+    } catch (err) {
+      console.error('Failed to delete staged file:', err);
+      return res.status(500).json({ error: 'Could not remove uploaded file.' });
+    }
+  });
+
+  async function handleSendRequest(req, res, multipartFiles = []) {
+    const isMultipart = multipartFiles.length > 0;
+
+    try {
+      const { valid: recipients, invalid: invalidEmails } = parseRecipients(req.body?.to);
       const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
       const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-      const files = Array.isArray(req.files) ? req.files : [];
 
-      if (!isValidEmail(to)) {
+      if (invalidEmails.length > 0) {
+        if (isMultipart) await storage.removeTempFiles(multipartFiles);
         return res.status(400).json({
-          error: 'Please enter a valid recipient email address.',
+          error: `Invalid email address: ${invalidEmails.join(', ')}`,
         });
+      }
+
+      if (recipients.length === 0) {
+        if (isMultipart) await storage.removeTempFiles(multipartFiles);
+        return res.status(400).json({
+          error: 'Please enter at least one recipient email address.',
+        });
+      }
+
+      if (recipients.length > maxRecipients) {
+        if (isMultipart) await storage.removeTempFiles(multipartFiles);
+        return res.status(400).json({
+          error: `You can send to at most ${maxRecipients} recipients per email.`,
+        });
+      }
+
+      let files = multipartFiles;
+      let stagedIds = [];
+
+      if (!isMultipart) {
+        const rawIds = req.body?.uploadIds;
+        if (Array.isArray(rawIds)) {
+          stagedIds = rawIds.map((id) => String(id || '').trim()).filter(Boolean);
+        }
+        if (stagedIds.length > maxFiles) {
+          return res.status(400).json({
+            error: `You can attach up to ${maxFiles} files per email.`,
+          });
+        }
+        if (stagedIds.length > 0) {
+          files = await storage.getStagedFiles(stagedIds);
+        }
       }
 
       if (files.length === 0) {
@@ -88,41 +202,284 @@ function createApp(options = {}) {
 
       const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
       if (totalBytes > maxTotalBytes) {
+        if (isMultipart) await storage.removeTempFiles(multipartFiles);
         return res.status(413).json({
-          error: `Total attachment size exceeds ${maxTotalMb} MB.`,
+          error: `Total upload size exceeds ${maxTotalMb} MB.`,
         });
       }
 
+      const useLink = totalBytes > directAttachBytes || hasBlockedAttachmentExt(files);
+
+      if (useLink) {
+        const batch = await storage.saveBatch({
+          files,
+          subject,
+          ttlHours: linkTtlHours,
+        });
+        if (stagedIds.length > 0) {
+          await storage.deleteStagedFiles(stagedIds);
+        }
+        const downloadUrl = `${getBaseUrl(req)}/d/${batch.token}`;
+
+        try {
+          const result = await emailSender({
+            to: recipients,
+            subject,
+            message,
+            files: batch.files,
+            downloadUrl,
+            expiresAt: batch.expiresAt,
+          });
+
+          return res.json({
+            ok: true,
+            to: recipients,
+            fileCount: batch.files.length,
+            totalBytes: batch.totalBytes,
+            deliveryType: 'link',
+            downloadUrl,
+            expiresAt: batch.expiresAt,
+            mode: result.mode,
+            messageId: result.messageId,
+            previewUrl: result.previewUrl,
+          });
+        } catch (err) {
+          await storage.deleteBatch(batch.token);
+          throw err;
+        }
+      }
+
       try {
-        const result = await emailSender({ to, subject, message, files });
+        const result = await emailSender({
+          to: recipients,
+          subject,
+          message,
+          files,
+        });
+
+        if (stagedIds.length > 0) {
+          await storage.deleteStagedFiles(stagedIds);
+        }
+
         return res.json({
           ok: true,
-          to,
+          to: recipients,
           fileCount: files.length,
           totalBytes,
+          deliveryType: 'attachment',
+          downloadUrl: null,
+          expiresAt: null,
           mode: result.mode,
           messageId: result.messageId,
           previewUrl: result.previewUrl,
         });
-      } catch (err) {
-        console.error('Failed to send email:', err);
-        return res.status(502).json({
-          error: 'Could not deliver the email. Check your SMTP settings and try again.',
-        });
+      } finally {
+        if (isMultipart) {
+          await storage.removeTempFiles(multipartFiles);
+        }
       }
-    });
+    } catch (err) {
+      if (isMultipart) {
+        await storage.removeTempFiles(multipartFiles);
+      }
+      if (err && err.code === 'STAGED_NOT_FOUND') {
+        return res.status(400).json({ error: err.message });
+      }
+      console.error('Failed to send email:', err);
+      return res.status(502).json({
+        error: formatMailerError(err),
+      });
+    }
+  }
+
+  app.post('/api/send', sendLimiter, (req, res) => {
+    if (req.is('multipart/form-data')) {
+      upload.array('files', maxFiles)(req, res, async (uploadErr) => {
+        const files = Array.isArray(req.files) ? req.files : [];
+        if (uploadErr) {
+          await storage.removeTempFiles(files);
+          if (uploadErr instanceof multer.MulterError) {
+            if (uploadErr.code === 'LIMIT_FILE_SIZE') {
+              return res.status(413).json({
+                error: `Files exceed the ${maxTotalMb} MB upload limit.`,
+              });
+            }
+            if (uploadErr.code === 'LIMIT_FILE_COUNT' || uploadErr.code === 'LIMIT_UNEXPECTED_FILE') {
+              return res.status(400).json({
+                error: `You can attach up to ${maxFiles} files per email.`,
+              });
+            }
+          }
+          return res.status(400).json({
+            error: uploadErr.message || 'Could not process uploaded files.',
+          });
+        }
+        return handleSendRequest(req, res, files);
+      });
+      return;
+    }
+
+    handleSendRequest(req, res, []);
   });
 
+  app.get('/api/batches/:token', async (req, res) => {
+    try {
+      const batch = await storage.getBatch(req.params.token);
+      if (!batch) {
+        return res.status(404).json({
+          error: 'This download link has expired or does not exist.',
+        });
+      }
+
+      return res.json({
+        ok: true,
+        token: batch.token,
+        subject: batch.subject,
+        createdAt: batch.createdAt,
+        expiresAt: batch.expiresAt,
+        totalBytes: batch.totalBytes,
+        zipUrl: batch.files.length > 1 ? `/d/${batch.token}/zip` : null,
+        files: batch.files.map((file) => ({
+          id: file.id,
+          name: file.originalname,
+          size: file.size,
+          downloadUrl: `/d/${batch.token}/files/${encodeURIComponent(file.id)}`,
+        })),
+      });
+    } catch (err) {
+      console.error('Failed to load batch:', err);
+      return res.status(500).json({ error: 'Could not load download details.' });
+    }
+  });
+
+  app.get('/d/:token', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'download.html'));
+  });
+
+  app.get('/d/:token/zip', async (req, res) => {
+    try {
+      const batch = await storage.getBatch(req.params.token);
+      if (!batch) {
+        return res.status(404).send('This download link has expired or does not exist.');
+      }
+
+      const safeTitle = (batch.subject || 'oxysend-files')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || 'oxysend-files';
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeTitle}.zip"`);
+
+      const archive = new ZipArchive({ zlib: { level: 1 } });
+
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          archive.abort();
+        }
+      });
+
+      archive.on('error', (err) => {
+        console.error('ZIP archive error:', err);
+        if (!res.headersSent) {
+          res.status(500).send('Could not build ZIP archive.');
+        } else {
+          res.end();
+        }
+      });
+
+      archive.pipe(res);
+
+      const usedNames = new Map();
+      for (const file of batch.files) {
+        const filePath = storage.resolveBatchFilePath(batch.token, file.storedName);
+        if (!filePath) continue;
+
+        const baseName = path.basename(file.originalname || 'file');
+        const count = usedNames.get(baseName) || 0;
+        usedNames.set(baseName, count + 1);
+        const zipEntryName =
+          count === 0
+            ? baseName
+            : `${path.basename(baseName, path.extname(baseName))} (${count})${path.extname(baseName)}`;
+
+        archive.file(filePath, { name: zipEntryName });
+      }
+
+      await archive.finalize();
+      return undefined;
+    } catch (err) {
+      console.error('ZIP download error:', err);
+      if (!res.headersSent) {
+        return res.status(500).send('Could not download files as ZIP.');
+      }
+      return undefined;
+    }
+  });
+
+  app.get('/d/:token/files/:fileId', async (req, res) => {
+    try {
+      const batch = await storage.getBatch(req.params.token);
+      if (!batch) {
+        return res.status(404).send('This download link has expired or does not exist.');
+      }
+
+      const file = batch.files.find((item) => item.id === req.params.fileId);
+      if (!file) {
+        return res.status(404).send('File not found in this upload.');
+      }
+
+      const filePath = storage.resolveBatchFilePath(batch.token, file.storedName);
+      if (!filePath) {
+        return res.status(404).send('File not found.');
+      }
+
+      return res.download(filePath, file.originalname, (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).send('File is no longer available.');
+        }
+      });
+    } catch (err) {
+      console.error('File download error:', err);
+      if (!res.headersSent) {
+        return res.status(500).send('Could not download file.');
+      }
+      return undefined;
+    }
+  });
+
+  app.locals.storage = storage;
   return app;
 }
 
 if (require.main === module) {
   const port = Number(process.env.PORT || 3000);
   const app = createApp();
-  app.listen(port, () => {
+  const { storage } = app.locals;
+
+  storage.cleanupExpiredBatches().catch((err) => {
+    console.warn('Initial cleanup warning:', err.message);
+  });
+
+  const cleanupInterval = setInterval(() => {
+    storage.cleanupExpiredBatches().catch((err) => {
+      console.warn('Scheduled cleanup warning:', err.message);
+    });
+  }, 30 * 60 * 1000);
+  cleanupInterval.unref();
+
+  app.listen(port, async () => {
     const mode = hasSmtpConfig() ? 'SMTP configured' : 'Test preview mode (Ethereal)';
     console.log(`OxySend running at http://localhost:${port} [${mode}]`);
+    if (hasSmtpConfig()) {
+      try {
+        await verifySmtpConnection();
+        console.log('SMTP connection verified.');
+      } catch (err) {
+        console.warn('SMTP verification failed:', err.message);
+      }
+    }
   });
 }
 
-module.exports = { createApp, getMaxTotalMb, MAX_FILES };
+module.exports = { createApp, MAX_FILES, MAX_RECIPIENTS };

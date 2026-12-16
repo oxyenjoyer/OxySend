@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OxySend — Download files</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="page">
+    <header class="topbar">
+      <a href="/" class="brand brand-link">
+        <span class="brand-mark" aria-hidden="true">:P</span>
+        <span class="brand-name">OxySend</span>
+      </a>
+    </header>
+
+    <section class="card" aria-label="Download shared files">
+      <div id="loadingState" class="card-head">
+        <h1>Loading files...</h1>
+        <p>Checking link validity.</p>
+      </div>
+
+      <div id="errorState" class="success-view" hidden>
+        <h2>Link unavailable</h2>
+        <p id="errorStateText" class="success-detail">This download link has expired or does not exist.</p>
+        <a href="/" class="secondary-btn link-btn">Send files with OxySend</a>
+      </div>
+
+      <div id="batchView" hidden>
+        <div class="card-head">
+          <h1 id="batchSubject">Files ready to download</h1>
+          <p id="batchMeta"></p>
+        </div>
+
+        <ul id="downloadFileList" class="file-list"></ul>
+
+        <div class="download-actions">
+          <a id="downloadAllBtn" class="submit-btn link-btn" href="#" hidden>Download all (.zip)</a>
+          <a href="/" class="secondary-btn link-btn">Send your own files</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    function formatBytes(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    async function initDownloadPage() {
+      const loadingState = document.getElementById('loadingState');
+      const errorState = document.getElementById('errorState');
+      const errorStateText = document.getElementById('errorStateText');
+      const batchView = document.getElementById('batchView');
+      const batchSubject = document.getElementById('batchSubject');
+      const batchMeta = document.getElementById('batchMeta');
+      const downloadFileList = document.getElementById('downloadFileList');
+      const downloadAllBtn = document.getElementById('downloadAllBtn');
+
+      const parts = window.location.pathname.split('/').filter(Boolean);
+      const token = parts[1];
+      if (!token) {
+        loadingState.hidden = true;
+        errorState.hidden = false;
+        return;
+      }
+
+      try {
+        const res = await fetch(`/api/batches/${encodeURIComponent(token)}`);
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'This download link has expired or does not exist.');
+        }
+
+        batchSubject.textContent = data.subject || 'Files ready to download';
+        const expiryDate = new Date(data.expiresAt);
+        const countLabel = data.files.length === 1 ? '1 file' : `${data.files.length} files`;
+        batchMeta.textContent = `${countLabel} (${formatBytes(data.totalBytes)}) · Expires ${expiryDate.toLocaleString()}`;
+
+        downloadFileList.innerHTML = '';
+        if (data.zipUrl) {
+          downloadAllBtn.href = data.zipUrl;
+          downloadAllBtn.hidden = false;
+        } else {
+          downloadAllBtn.hidden = true;
+          downloadAllBtn.removeAttribute('href');
+        }
+        data.files.forEach((file) => {
+          const li = document.createElement('li');
+          li.className = 'file-item';
+
+          const meta = document.createElement('div');
+          meta.className = 'file-meta';
+
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'file-name';
+          nameSpan.textContent = file.name;
+
+          const sizeSpan = document.createElement('span');
+          sizeSpan.className = 'file-size';
+          sizeSpan.textContent = formatBytes(file.size);
+
+          meta.append(nameSpan, sizeSpan);
+
+          const dlLink = document.createElement('a');
+          dlLink.className = 'download-file-btn';
+          dlLink.href = file.downloadUrl;
+          dlLink.textContent = 'Download';
+
+          li.append(meta, dlLink);
+          downloadFileList.appendChild(li);
+        });
+
+        loadingState.hidden = true;
+        batchView.hidden = false;
+      } catch (err) {
+        loadingState.hidden = true;
+        errorStateText.textContent = err.message || 'This download link has expired or does not exist.';
+        errorState.hidden = false;
+      }
+    }
+
+    initDownloadPage();
+  </script>
+</body>
+</html>

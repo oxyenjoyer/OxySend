@@ -1,6 +1,12 @@
 # OxySend
 
-Send files to any email address with zero login or signup. Open the page, enter the recipient email, write a title/message, attach files, and send.
+Send files to one or more email addresses with zero login required. Open the page, enter recipients, add a title/message, drop files (up to 500 MB), and send.
+
+## How delivery works
+
+- **Files up to 15 MB total (safe extensions):** Sent directly as email attachments and temporary uploads are deleted immediately.
+- **Files over 15 MB (up to 500 MB) or script/executable extensions:** Stored temporarily for 24 hours and delivered as a download link (`/d/<token>`). Expired batches are automatically deleted.
+- **Multiple recipients:** Enter comma/space-separated addresses across any domain or subdomain (e.g. `alex@company.io, team@mail.dept.edu`).
 
 ## Quick start
 
@@ -9,24 +15,35 @@ npm install
 npm start
 ```
 
-Open `http://localhost:3000` in your browser.
+Open `http://localhost:3000` in your browser. Without `.env` SMTP settings, OxySend runs in **test preview mode** using Ethereal and provides a preview link for every email sent.
 
-## Email delivery configuration
+## Connecting Brevo for real email delivery
 
-Out of the box, if no SMTP credentials are set, OxySend runs in **test preview mode** using [Ethereal](https://ethereal.email) and gives you a preview link for every email sent.
-
-To deliver real emails to any inbox, copy `.env.example` to `.env` and fill in your SMTP provider details (Gmail App Password, Brevo, Resend SMTP, Mailgun, etc.):
+1. Create a free account at [Brevo](https://www.brevo.com).
+2. Verify your sender email under **Senders, Domains & IPs -> Senders**.
+3. Go to **SMTP & API -> SMTP** and copy your SMTP login (`SMTP_USER`) and SMTP key (`SMTP_PASS`).
+4. Copy `.env.example` to `.env` and fill in:
 
 ```env
 PORT=3000
-SMTP_HOST=smtp.gmail.com
+SMTP_HOST=smtp-relay.brevo.com
 SMTP_PORT=587
 SMTP_SECURE=false
-SMTP_USER=you@gmail.com
-SMTP_PASS=your-app-password
-MAIL_FROM="OxySend <you@gmail.com>"
-MAX_TOTAL_MB=20
+SMTP_USER=your-brevo-smtp-login
+SMTP_PASS=your-brevo-smtp-key
+MAIL_FROM="OxySend <your-verified-sender@example.com>"
+MAX_TOTAL_MB=500
+DIRECT_ATTACH_MB=15
+LINK_TTL_HOURS=24
 ```
+
+When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx).
+
+## Before deploying publicly (Storage reminder)
+
+Right now [`src/storage.js`](src/storage.js) writes temporary and 24-hour batch files to the local `storage/` folder. Before going public:
+- Either deploy on a host with a **persistent disk/volume** (not an ephemeral free dyno/serverless function), **or**
+- Update [`src/storage.js`](src/storage.js) to use **Cloudflare R2 / S3** with a 24-hour lifecycle expiry rule so your app server stores 0 bytes on disk.
 
 ## Tests
 
