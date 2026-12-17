@@ -41,11 +41,24 @@ MAX_STORAGE_MB=4096
 
 When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). If your cloud host blocks outbound SMTP port `587`, add `BREVO_API_KEY` (a Brevo v3 API key from **SMTP & API -> API Keys**) and OxySend will automatically use or fall back to Brevo's HTTPS API. Health monitoring is available at `GET /api/health`, and a production `Dockerfile` is included.
 
-## Before deploying publicly (Storage reminder)
+## Public deployment & Cloudflare R2 storage
 
-Right now [`src/storage.js`](src/storage.js) writes temporary and 24-hour batch files to the local `storage/` folder. Before going public:
-- Either deploy on a host with a **persistent disk/volume** (not an ephemeral free dyno/serverless function), **or**
-- Update [`src/storage.js`](src/storage.js) to use **Cloudflare R2 / S3** with a 24-hour lifecycle expiry rule so your app server stores 0 bytes on disk.
+By default, files are stored in the local `storage/` folder (`STORAGE_DRIVER=local`). For public cloud deployments where the server has no persistent disk, configure **Cloudflare R2** (10 GB free, $0 egress):
+
+1. Create a bucket in **Cloudflare Dashboard -> R2 Object Storage** (e.g., `oxysend-files`).
+2. *(Recommended)* Under **Bucket Settings -> Object lifecycle rules**, add a rule to delete objects after **1 day** as a safety net.
+3. Under **R2 -> Manage R2 API Tokens**, create an **Object Read & Write** token scoped to your bucket and copy the **Account ID**, **Access Key ID**, and **Secret Access Key**.
+4. Set these environment variables on your host:
+
+```env
+STORAGE_DRIVER=r2
+R2_ACCOUNT_ID=your-cloudflare-account-id
+R2_ACCESS_KEY_ID=your-r2-access-key-id
+R2_SECRET_ACCESS_KEY=your-r2-secret-access-key
+R2_BUCKET=oxysend-files
+```
+
+When `R2_*` credentials are set, OxySend streams uploads straight into R2, removes temporary local buffers immediately, serves individual downloads via 5-minute presigned R2 URLs, and streams multi-file `.zip` downloads from R2.
 
 ## Tests
 

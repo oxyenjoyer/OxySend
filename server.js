@@ -68,7 +68,12 @@ function createApp(options = {}) {
   const maxStorageBytes = maxStorageMb > 0 ? Math.floor(maxStorageMb * 1024 * 1024) : 0;
 
   const storageDir = options.storageDir || path.join(__dirname, 'storage');
-  const storage = createStorage(storageDir);
+  const storage =
+    options.storage ||
+    createStorage(storageDir, {
+      driver: options.storageDriver,
+      r2: options.r2,
+    });
   const quota = createDailyQuota(storageDir, dailyEmailLimit);
   const emailSender = options.sendEmail || sendEmail;
 
@@ -138,6 +143,7 @@ function createApp(options = {}) {
     res.json({
       ok: true,
       mode: getDeliveryMode(),
+      storageDriver: storage.driver,
       maxTotalMb,
       directAttachMb,
       linkTtlHours,
@@ -155,6 +161,7 @@ function createApp(options = {}) {
       res.json({
         ok: true,
         mode: getDeliveryMode(),
+        storageDriver: storage.driver,
         storageUsedMb: Number((usedBytes / (1024 * 1024)).toFixed(2)),
         maxStorageMb,
         dailyEmailLimit: quotaStatus.limit,
@@ -521,8 +528,8 @@ function createApp(options = {}) {
 
       const usedZipNames = new Set();
       for (const file of batch.files) {
-        const filePath = storage.resolveBatchFilePath(batch.token, file.storedName);
-        if (!filePath) continue;
+        const stream = await storage.getBatchFileStream(batch, file);
+        if (!stream) continue;
 
         const leafName = String(file.originalname || 'file').split(/[/\\]/).pop() || 'file';
         const ext = path.extname(leafName);
@@ -535,7 +542,7 @@ function createApp(options = {}) {
         }
         usedZipNames.add(zipEntryName.toLowerCase());
 
-        archive.file(filePath, { name: zipEntryName });
+        archive.append(stream, { name: zipEntryName });
       }
 
       await archive.finalize();
@@ -561,12 +568,16 @@ function createApp(options = {}) {
         return res.status(404).send('File not found in this upload.');
       }
 
-      const filePath = storage.resolveBatchFilePath(batch.token, file.storedName);
-      if (!filePath) {
+      const downloadTarget = await storage.getBatchFileDownload(batch, file);
+      if (!downloadTarget) {
         return res.status(404).send('File not found.');
       }
 
-      return res.download(filePath, file.originalname, (err) => {
+      if (downloadTarget.type === 'redirect') {
+        return res.redirect(302, downloadTarget.url);
+      }
+
+      return res.download(downloadTarget.path, downloadTarget.filename, (err) => {
         if (err && !res.headersSent) {
           res.status(404).send('File is no longer available.');
         }
@@ -610,7 +621,7 @@ if (require.main === module) {
           ? 'Brevo HTTPS API configured'
           : 'Test preview mode (Ethereal)';
 
-    console.log(`OxySend running at http://localhost:${port} [${label}]`);
+    console.log(`OxySend running at http://localhost:${port} [${label} | storage: ${storage.driver}]`);
     if (hasSmtpConfig()) {
       try {
         await verifySmtpConnection();

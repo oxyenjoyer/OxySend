@@ -5,7 +5,9 @@ const fsp = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const { createApp } = require('../server');
+const { encodeContentDisposition } = require('../src/r2Storage');
 const {
   isValidEmail,
   parseRecipients,
@@ -864,5 +866,243 @@ test('Brevo API error mapping, getDeliveryMode, and BASE_URL edge cases', async 
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
     }
+  }
+});
+
+function createMockR2Store() {
+  const objects = new Map();
+
+  async function readBody(body) {
+    if (Buffer.isBuffer(body)) return body;
+    if (typeof body === 'string') return Buffer.from(body, 'utf8');
+    if (body instanceof Uint8Array) return Buffer.from(body);
+    const chunks = [];
+    for await (const chunk of body) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  const s3Client = {
+    async send(command) {
+      const name = command.constructor.name;
+      const input = command.input || {};
+
+      if (name === 'PutObjectCommand') {
+        const buf = await readBody(input.Body);
+        objects.set(input.Key, { body: buf, lastModified: new Date() });
+        return {};
+      }
+
+      if (name === 'GetObjectCommand') {
+        const item = objects.get(input.Key);
+        if (!item) {
+          const err = new Error('NoSuchKey');
+          err.name = 'NoSuchKey';
+          throw err;
+        }
+        return { Body: Readable.from(item.body) };
+      }
+
+      if (name === 'CopyObjectCommand') {
+        const slashIdx = String(input.CopySource || '').indexOf('/');
+        const rawSourceKey = decodeURIComponent(input.CopySource.slice(slashIdx + 1));
+        const src = objects.get(rawSourceKey);
+        if (!src) {
+          const err = new Error('NoSuchKey');
+          err.name = 'NoSuchKey';
+          throw err;
+        }
+        objects.set(input.Key, { body: Buffer.from(src.body), lastModified: new Date() });
+        return {};
+      }
+
+      if (name === 'ListObjectsV2Command') {
+        const prefix = input.Prefix || '';
+        const matching = [];
+        for (const [Key, val] of objects.entries()) {
+          if (Key.startsWith(prefix)) {
+            matching.push({ Key, Size: val.body.length, LastModified: val.lastModified });
+          }
+        }
+        return { Contents: matching, IsTruncated: false };
+      }
+
+      if (name === 'DeleteObjectsCommand') {
+        for (const obj of input.Delete?.Objects || []) {
+          objects.delete(obj.Key);
+        }
+        return {};
+      }
+
+      throw new Error(`Unexpected mock S3 command: ${name}`);
+    },
+  };
+
+  return {
+    objects,
+    s3Client,
+    async uploadFn({ Key, Body }) {
+      const buf = await readBody(Body);
+      objects.set(Key, { body: buf, lastModified: new Date() });
+    },
+    async getSignedUrlFn(_client, command) {
+      const { Key, ResponseContentDisposition } = command.input;
+      return `https://r2-presigned.example/${encodeURIComponent(Key)}?disposition=${encodeURIComponent(ResponseContentDisposition || '')}`;
+    },
+  };
+}
+
+test('Cloudflare R2 driver: pre-upload, delete, direct attachment via getBuffer/getStream, and zero local persistence', async () => {
+  const mockR2 = createMockR2Store();
+  let capturedEmailFiles = null;
+
+  const ctx = await startTestServer({
+    storageDriver: 'r2',
+    r2: {
+      bucket: 'test-bucket',
+      accountId: 'acc123',
+      accessKeyId: 'key',
+      secretAccessKey: 'secret',
+      s3Client: mockR2.s3Client,
+      uploadFn: mockR2.uploadFn,
+      getSignedUrlFn: mockR2.getSignedUrlFn,
+    },
+    directAttachMb: 15,
+    sendEmail: async (payload) => {
+      capturedEmailFiles = payload.files;
+      const buf = await payload.files[0].getBuffer();
+      assert.equal(buf.toString('utf8'), 'r2 direct bytes');
+      return { messageId: 'r2-att-ok', mode: 'brevo-api', previewUrl: null };
+    },
+  });
+
+  try {
+    assert.equal(ctx.storage.driver, 'r2');
+    const cfg = await (await fetch(`${ctx.baseUrl}/api/config`)).json();
+    assert.equal(cfg.storageDriver, 'r2');
+
+    // 1. Pre-upload two files -> stored in R2, local tmp stays empty
+    const f1 = new FormData();
+    f1.append('file', new Blob(['r2 direct bytes'], { type: 'text/plain' }), 'hello.txt');
+    const up1 = await (await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: f1 })).json();
+    assert.equal(up1.ok, true);
+
+    const f2 = new FormData();
+    f2.append('file', new Blob(['remove me'], { type: 'text/plain' }), 'trash.txt');
+    const up2 = await (await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: f2 })).json();
+
+    assert.equal((await fsp.readdir(ctx.storage.tmpDir)).length, 0);
+    assert.equal(mockR2.objects.size, 4); // 2 files + 2 meta.json
+
+    // 2. Delete second staged file -> removed from R2
+    await fetch(`${ctx.baseUrl}/api/uploads/${up2.id}`, { method: 'DELETE' });
+    assert.equal(mockR2.objects.size, 2);
+
+    // 3. Send direct attachment using R2 staged file -> cleans up R2 staged objects
+    const sendRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: 'user@company.io', uploadIds: [up1.id] }),
+    });
+    assert.equal(sendRes.status, 200);
+    assert.equal(capturedEmailFiles.length, 1);
+    assert.equal(mockR2.objects.size, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Cloudflare R2 driver: large batch copy, retry safety, presigned redirect, ZIP stream, and expiry cleanup', async () => {
+  const mockR2 = createMockR2Store();
+  let attempt = 0;
+
+  const ctx = await startTestServer({
+    storageDriver: 'r2',
+    r2: {
+      bucket: 'test-bucket',
+      accountId: 'acc123',
+      accessKeyId: 'key',
+      secretAccessKey: 'secret',
+      s3Client: mockR2.s3Client,
+      uploadFn: mockR2.uploadFn,
+      getSignedUrlFn: mockR2.getSignedUrlFn,
+    },
+    maxTotalMb: 1,
+    directAttachMb: 0.0005, // 524 bytes
+    maxStorageMb: 0.01,
+    sendEmail: async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error('Transient error');
+      return { messageId: 'r2-link-ok', mode: 'brevo-api', previewUrl: null };
+    },
+  });
+
+  try {
+    const f1 = new FormData();
+    f1.append('file', new Blob(['A'.repeat(700)], { type: 'text/plain' }), 'my "report" (1).txt');
+    const up1 = await (await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: f1 })).json();
+
+    const f2 = new FormData();
+    f2.append('file', new Blob(['B'.repeat(700)], { type: 'text/plain' }), 'café.txt');
+    const up2 = await (await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: f2 })).json();
+
+    // 1. First send fails -> R2 batch cleaned, R2 staged objects preserved for retry
+    const failRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: 'team@sub.domain.org', uploadIds: [up1.id, up2.id] }),
+    });
+    assert.equal(failRes.status, 502);
+    const batchKeysAfterFail = [...mockR2.objects.keys()].filter((k) => k.startsWith('batches/'));
+    assert.equal(batchKeysAfterFail.length, 0);
+
+    // 2. Retry succeeds -> staged cleaned, batch created in R2
+    const okRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: 'team@sub.domain.org', uploadIds: [up1.id, up2.id] }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    const token = okBody.downloadUrl.split('/d/')[1];
+
+    const stagedKeysAfterSend = [...mockR2.objects.keys()].filter((k) => k.startsWith('staged/'));
+    assert.equal(stagedKeysAfterSend.length, 0);
+
+    // 3. Individual file download redirects (302) to presigned R2 URL with encoded disposition
+    const dlRes = await fetch(`${ctx.baseUrl}/d/${token}/files/1`, { redirect: 'manual' });
+    assert.equal(dlRes.status, 302);
+    const location = dlRes.headers.get('location');
+    assert.ok(location.startsWith('https://r2-presigned.example/'));
+    assert.ok(location.includes('filename'));
+
+    assert.ok(encodeContentDisposition('résumé "final"\n.pdf').includes("filename*=UTF-8''"));
+
+    // 4. Multi-file ZIP streams directly from R2 objects
+    const zipRes = await fetch(`${ctx.baseUrl}/d/${token}/zip`);
+    assert.equal(zipRes.status, 200);
+    const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+    assert.equal(zipBuf[0], 0x50);
+    assert.equal(zipBuf[1], 0x4b);
+
+    // 5. Expired batch in R2 is deleted on cleanupExpiredBatches()
+    const metaKey = `batches/${token}/meta.json`;
+    const meta = JSON.parse(mockR2.objects.get(metaKey).body.toString('utf8'));
+    meta.expiresAt = Date.now() - 1000;
+    mockR2.objects.get(metaKey).body = Buffer.from(JSON.stringify(meta), 'utf8');
+
+    // Also insert an old orphaned R2 object without meta.json (> 1h old)
+    mockR2.objects.set('staged/00000000000000000000000000000000/orphan.bin', {
+      body: Buffer.from('orphan'),
+      lastModified: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    });
+
+    const cleaned = await ctx.storage.cleanupExpiredBatches();
+    assert.equal(cleaned.removedBatches, 1);
+    assert.equal(cleaned.removedStaged, 1);
+    assert.equal(mockR2.objects.size, 0);
+  } finally {
+    await ctx.close();
   }
 });

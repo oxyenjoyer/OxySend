@@ -303,9 +303,14 @@ async function sendViaBrevoApi(
   if (!downloadUrl && Array.isArray(files) && files.length > 0) {
     const attachments = [];
     for (const file of files) {
-      const buffer = file.buffer
-        ? file.buffer
-        : await fsp.readFile(file.path);
+      let buffer;
+      if (file.buffer) {
+        buffer = file.buffer;
+      } else if (typeof file.getBuffer === 'function') {
+        buffer = await file.getBuffer();
+      } else {
+        buffer = await fsp.readFile(file.path);
+      }
       attachments.push({
         name: file.originalname,
         content: buffer.toString('base64'),
@@ -416,11 +421,26 @@ async function sendEmail(
   };
 
   if (!downloadUrl) {
-    mailOptions.attachments = files.map((file) => ({
-      filename: file.originalname,
-      ...(file.path ? { path: file.path } : { content: file.buffer }),
-      contentType: file.mimetype,
-    }));
+    mailOptions.attachments = await Promise.all(
+      files.map(async (file) => {
+        if (file.path) {
+          return {
+            filename: file.originalname,
+            path: file.path,
+            contentType: file.mimetype,
+          };
+        }
+        const content =
+          typeof file.getStream === 'function'
+            ? await file.getStream()
+            : file.buffer;
+        return {
+          filename: file.originalname,
+          content,
+          contentType: file.mimetype,
+        };
+      })
+    );
   }
 
   try {

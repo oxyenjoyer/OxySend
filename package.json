@@ -16,6 +16,9 @@
   ],
   "license": "MIT",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1192.0",
+    "@aws-sdk/lib-storage": "^3.1192.0",
+    "@aws-sdk/s3-request-presigner": "^3.1192.0",
     "archiver": "^8.0.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

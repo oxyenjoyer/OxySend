@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { createR2Storage, hasR2Config } = require('./r2Storage');
 
 const TOKEN_RE = /^[a-f0-9]{32}$/;
 
@@ -12,7 +13,7 @@ function sanitizeFilename(name) {
   return cleaned || 'file';
 }
 
-function createStorage(baseDir) {
+function createLocalStorage(baseDir) {
   const rootDir = path.resolve(baseDir);
   const tmpDir = path.join(rootDir, 'tmp');
   const stagedDir = path.join(rootDir, 'staged');
@@ -143,6 +144,8 @@ function createStorage(baseDir) {
         size: meta.size,
         mimetype: meta.mimetype,
         path: filePath,
+        getStream: async () => fs.createReadStream(filePath),
+        getBuffer: () => fsp.readFile(filePath),
       });
     }
 
@@ -336,7 +339,24 @@ function createStorage(baseDir) {
     return tmpBytes + stagedBytes + batchesBytes;
   }
 
+  async function getBatchFileStream(batch, file) {
+    const filePath = resolveBatchFilePath(batch.token, file.storedName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return null;
+    }
+    return fs.createReadStream(filePath);
+  }
+
+  async function getBatchFileDownload(batch, file) {
+    const filePath = resolveBatchFilePath(batch.token, file.storedName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return null;
+    }
+    return { type: 'path', path: filePath, filename: file.originalname };
+  }
+
   return {
+    driver: 'local',
     rootDir,
     tmpDir,
     stagedDir,
@@ -351,13 +371,30 @@ function createStorage(baseDir) {
     deleteBatch,
     getBatch,
     resolveBatchFilePath,
+    getBatchFileStream,
+    getBatchFileDownload,
     cleanupExpiredBatches,
     getStorageUsageBytes,
   };
 }
 
+function createStorage(baseDir, options = {}) {
+  const configuredDriver = (options.driver || process.env.STORAGE_DRIVER || '').trim().toLowerCase();
+  const useR2 =
+    configuredDriver === 'r2' ||
+    (configuredDriver !== 'local' && (Boolean(options.r2) || hasR2Config()));
+
+  if (useR2) {
+    return createR2Storage(baseDir, options.r2);
+  }
+  return createLocalStorage(baseDir);
+}
+
 module.exports = {
   createStorage,
+  createLocalStorage,
+  createR2Storage,
+  hasR2Config,
   sanitizeFilename,
   TOKEN_RE,
 };
