@@ -14,9 +14,7 @@
                        .__.'                                             
 ```
 ![Node.js](https://img.shields.io/badge/Node.js-24-000000?style=flat&logo=nodedotjs&logoColor=white)
-
 ![Auth](https://img.shields.io/badge/Login-Not%20Required-ffffff?style=flat)
-
 ![Storage](https://img.shields.io/badge/Storage-B2%20%7C%20R2%20%7C%20Local-000000?style=flat)
 
 Send files to any email address with zero login required.
