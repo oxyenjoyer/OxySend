@@ -165,12 +165,25 @@ function hasBrevoApiConfig() {
   return Boolean(process.env.BREVO_API_KEY && process.env.BREVO_API_KEY.trim());
 }
 
+function getGmailCredentials(options = {}) {
+  const user = String(options.gmailUser ?? process.env.GMAIL_USER ?? '').trim();
+  const pass = String(options.gmailAppPass ?? process.env.GMAIL_APP_PASS ?? '').replace(/\s+/g, '');
+  return { user, pass };
+}
+
+function hasGmailConfig(options = {}) {
+  if (options.gmailTransporter) return true;
+  const { user, pass } = getGmailCredentials(options);
+  return Boolean(user && pass);
+}
+
 function getDeliveryMode() {
   if (process.env.MAIL_TRANSPORT === 'brevo-api' && hasBrevoApiConfig()) {
     return 'brevo-api';
   }
   if (hasSmtpConfig()) return 'smtp';
   if (hasBrevoApiConfig()) return 'brevo-api';
+  if (hasGmailConfig()) return 'gmail';
   return 'preview';
 }
 
@@ -210,7 +223,11 @@ async function resolveTransporter() {
 
 async function verifySmtpConnection() {
   if (!hasSmtpConfig()) {
-    return { configured: hasBrevoApiConfig(), ok: true, mode: getDeliveryMode() };
+    return {
+      configured: hasBrevoApiConfig() || hasGmailConfig(),
+      ok: true,
+      mode: getDeliveryMode(),
+    };
   }
   const { transporter } = await resolveTransporter();
   await transporter.verify();
@@ -279,6 +296,33 @@ function buildEmailContent({ subject, message, files, downloadUrl = null, expire
   };
 }
 
+async function buildNodemailerAttachments(files, downloadUrl) {
+  if (downloadUrl || !Array.isArray(files) || files.length === 0) {
+    return undefined;
+  }
+
+  return Promise.all(
+    files.map(async (file) => {
+      if (file.path) {
+        return {
+          filename: file.originalname,
+          path: file.path,
+          contentType: file.mimetype,
+        };
+      }
+      const content =
+        typeof file.getStream === 'function'
+          ? await file.getStream()
+          : file.buffer;
+      return {
+        filename: file.originalname,
+        content,
+        contentType: file.mimetype,
+      };
+    })
+  );
+}
+
 async function sendViaBrevoApi(
   { recipients, content, files, downloadUrl, fromAddress },
   options = {}
@@ -345,6 +389,52 @@ async function sendViaBrevoApi(
   };
 }
 
+async function sendViaGmail(
+  { recipients, content, files, downloadUrl, fromAddress },
+  options = {}
+) {
+  const { user, pass } = getGmailCredentials(options);
+  const transporter =
+    options.gmailTransporter ||
+    nodemailer.createTransport({
+      host: 'smtp.gmail.com',
+      port: 465,
+      secure: true,
+      auth: { user, pass },
+    });
+
+  const parsedFrom = parseFromAddress(fromAddress);
+  const gmailFrom = user
+    ? (parsedFrom.name ? `"${parsedFrom.name}" <${user}>` : user)
+    : fromAddress;
+
+  const attachments = await buildNodemailerAttachments(files, downloadUrl);
+  const info = await transporter.sendMail({
+    from: gmailFrom,
+    to: recipients,
+    subject: content.subject,
+    text: content.text,
+    html: content.html,
+    ...(attachments ? { attachments } : {}),
+  });
+
+  return {
+    messageId: info.messageId,
+    mode: 'gmail',
+    previewUrl: null,
+  };
+}
+
+function shouldFallbackFromBrevoApi(err) {
+  if (!err) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
+  if (err.code === 'BREVO_API_ERROR') {
+    // 401/403 covers 90-day expired/revoked API key; 429 is quota; 5xx is Brevo outage.
+    return err.statusCode === 401 || err.statusCode === 403 || err.statusCode === 429 || err.statusCode >= 500;
+  }
+  return true;
+}
+
 function formatMailerError(err) {
   if (err?.code === 'BREVO_API_ERROR') {
     if (err.statusCode === 401 || err.statusCode === 403) {
@@ -369,7 +459,7 @@ function formatMailerError(err) {
   const code = err?.code || '';
   const responseCode = err?.responseCode;
   if (code === 'EAUTH' || responseCode === 535) {
-    return 'SMTP authentication failed. Check SMTP_USER and SMTP_PASS.';
+    return 'SMTP authentication failed. Check your mail username and password.';
   }
   if (SMTP_NETWORK_ERROR_CODES.has(code)) {
     return 'Could not connect to the SMTP server. Check SMTP_HOST and SMTP_PORT.';
@@ -394,6 +484,7 @@ async function sendEmail(
 
   const content = buildEmailContent({ subject, message, files, downloadUrl, expiresAt });
   const fromAddress = process.env.MAIL_FROM || '"OxySend" <noreply@oxysend.local>';
+  const gmailAvailable = hasGmailConfig(options);
 
   const preferBrevoApi =
     !options.transporter &&
@@ -402,7 +493,24 @@ async function sendEmail(
       (!hasSmtpConfig() && (hasBrevoApiConfig() || Boolean(options.brevoApiKey))));
 
   if (preferBrevoApi) {
-    return sendViaBrevoApi(
+    try {
+      return await sendViaBrevoApi(
+        { recipients, content, files, downloadUrl, fromAddress },
+        options
+      );
+    } catch (err) {
+      if (gmailAvailable && shouldFallbackFromBrevoApi(err)) {
+        return sendViaGmail(
+          { recipients, content, files, downloadUrl, fromAddress },
+          options
+        );
+      }
+      throw err;
+    }
+  }
+
+  if (!options.transporter && !hasSmtpConfig() && gmailAvailable) {
+    return sendViaGmail(
       { recipients, content, files, downloadUrl, fromAddress },
       options
     );
@@ -412,36 +520,15 @@ async function sendEmail(
     ? { transporter: options.transporter, mode: options.mode || 'custom' }
     : await resolveTransporter();
 
+  const attachments = await buildNodemailerAttachments(files, downloadUrl);
   const mailOptions = {
     from: fromAddress,
     to: recipients,
     subject: content.subject,
     text: content.text,
     html: content.html,
+    ...(attachments ? { attachments } : {}),
   };
-
-  if (!downloadUrl) {
-    mailOptions.attachments = await Promise.all(
-      files.map(async (file) => {
-        if (file.path) {
-          return {
-            filename: file.originalname,
-            path: file.path,
-            contentType: file.mimetype,
-          };
-        }
-        const content =
-          typeof file.getStream === 'function'
-            ? await file.getStream()
-            : file.buffer;
-        return {
-          filename: file.originalname,
-          content,
-          contentType: file.mimetype,
-        };
-      })
-    );
-  }
 
   try {
     const info = await transporter.sendMail(mailOptions);
@@ -453,16 +540,32 @@ async function sendEmail(
       previewUrl,
     };
   } catch (err) {
-    const canFallbackToApi =
-      SMTP_NETWORK_ERROR_CODES.has(err?.code) &&
-      (hasBrevoApiConfig() || Boolean(options.brevoApiKey));
+    const brevoApiAvailable = hasBrevoApiConfig() || Boolean(options.brevoApiKey);
 
-    if (canFallbackToApi) {
-      return sendViaBrevoApi(
+    if (SMTP_NETWORK_ERROR_CODES.has(err?.code) && brevoApiAvailable) {
+      try {
+        return await sendViaBrevoApi(
+          { recipients, content, files, downloadUrl, fromAddress },
+          options
+        );
+      } catch (apiErr) {
+        if (gmailAvailable && shouldFallbackFromBrevoApi(apiErr)) {
+          return sendViaGmail(
+            { recipients, content, files, downloadUrl, fromAddress },
+            options
+          );
+        }
+        throw apiErr;
+      }
+    }
+
+    if (SMTP_NETWORK_ERROR_CODES.has(err?.code) && gmailAvailable) {
+      return sendViaGmail(
         { recipients, content, files, downloadUrl, fromAddress },
         options
       );
     }
+
     throw err;
   }
 }
@@ -476,6 +579,8 @@ module.exports = {
   formatBytes,
   hasSmtpConfig,
   hasBrevoApiConfig,
+  hasGmailConfig,
+  getGmailCredentials,
   getDeliveryMode,
   verifySmtpConnection,
   buildEmailContent,

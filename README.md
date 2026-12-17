@@ -22,7 +22,7 @@ Open `http://localhost:3000` in your browser. Without `.env` SMTP settings, OxyS
 1. Create a free account at [Brevo](https://www.brevo.com).
 2. Verify your sender email under **Senders, Domains & IPs -> Senders**.
 3. Go to **SMTP & API -> SMTP** and copy your SMTP login (`SMTP_USER`) and SMTP key (`SMTP_PASS`).
-4. Copy `.env.example` to `.env` and fill in:
+4. Create `.env` and fill in:
 
 ```env
 PORT=3000
@@ -39,7 +39,7 @@ DAILY_EMAIL_LIMIT=250
 MAX_STORAGE_MB=4096
 ```
 
-When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). If your cloud host blocks outbound SMTP port `587`, add `BREVO_API_KEY` (a Brevo v3 API key from **SMTP & API -> API Keys**) and OxySend will automatically use or fall back to Brevo's HTTPS API. Health monitoring is available at `GET /api/health`, and a production `Dockerfile` is included.
+When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). If your cloud host blocks outbound SMTP port `587`, add `BREVO_API_KEY` (a Brevo v3 API key from **SMTP & API -> API Keys**) and OxySend will automatically use or fall back to Brevo's HTTPS API. You can also set `GMAIL_USER` and `GMAIL_APP_PASS` (a 16-character Google App Password) as an automatic fallback if Brevo's API key ever expires after 90 days of inactivity. Health monitoring is available at `GET /api/health`, and a production `Dockerfile` is included.
 
 ## Public deployment & Cloudflare R2 storage
 

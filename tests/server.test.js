@@ -15,6 +15,7 @@ const {
   hasBlockedAttachmentExt,
   escapeHtml,
   getDeliveryMode,
+  getGmailCredentials,
   buildEmailContent,
   formatMailerError,
   sendEmail,
@@ -1104,5 +1105,140 @@ test('Cloudflare R2 driver: large batch copy, retry safety, presigned redirect, 
     assert.equal(mockR2.objects.size, 0);
   } finally {
     await ctx.close();
+  }
+});
+
+test('Gmail fallback: strips spaces in App Password, handles 90-day Brevo 401 expiry, and chained SMTP->API->Gmail fallback', async () => {
+  assert.deepEqual(
+    getGmailCredentials({ gmailUser: ' ops@gmail.com ', gmailAppPass: 'abcd efgh ijkl mnop' }),
+    { user: 'ops@gmail.com', pass: 'abcdefghijklmnop' }
+  );
+
+  const sentViaGmail = [];
+  const fakeGmailTransporter = {
+    async sendMail(mail) {
+      sentViaGmail.push(mail);
+      return { messageId: '<gmail-ok@gmail.com>' };
+    },
+  };
+
+  // 1. Brevo API returns 401 (expired key) -> falls back to Gmail cleanly
+  const expiredApiFetch = async () =>
+    new Response(JSON.stringify({ message: 'Key not found' }), { status: 401 });
+
+  const prevFrom = process.env.MAIL_FROM;
+  process.env.MAIL_FROM = '"OxySend" <brevo@example.com>';
+  try {
+    const res1 = await sendEmail(
+      {
+        to: ['alice@company.io'],
+        subject: 'Expired key test',
+        message: 'Still delivered',
+        files: [{ originalname: 'doc.txt', size: 3, buffer: Buffer.from('abc') }],
+      },
+      {
+        preferBrevoApi: true,
+        brevoApiKey: 'expired-key',
+        fetchImpl: expiredApiFetch,
+        gmailUser: 'oxysend.backup@gmail.com',
+        gmailAppPass: 'abcd efgh ijkl mnop',
+        gmailTransporter: fakeGmailTransporter,
+      }
+    );
+
+    assert.equal(res1.mode, 'gmail');
+    assert.equal(res1.messageId, '<gmail-ok@gmail.com>');
+    assert.equal(sentViaGmail.length, 1);
+    assert.equal(sentViaGmail[0].from, '"OxySend" <oxysend.backup@gmail.com>');
+    assert.equal(sentViaGmail[0].attachments.length, 1);
+
+    // 2. Brevo API returns 400 (bad recipient) -> must NOT fall back to Gmail
+    const bad400Fetch = async () =>
+      new Response(JSON.stringify({ message: 'Invalid recipient' }), { status: 400 });
+
+    await assert.rejects(
+      () =>
+        sendEmail(
+          {
+            to: ['bad@example.com'],
+            subject: 'Bad request',
+            message: 'Nope',
+            files: [{ originalname: 'doc.txt', size: 3, buffer: Buffer.from('abc') }],
+          },
+          {
+            preferBrevoApi: true,
+            brevoApiKey: 'active-key',
+            fetchImpl: bad400Fetch,
+            gmailUser: 'oxysend.backup@gmail.com',
+            gmailAppPass: 'abcdefghijklmnop',
+            gmailTransporter: fakeGmailTransporter,
+          }
+        ),
+      (err) => err.code === 'BREVO_API_ERROR' && err.statusCode === 400
+    );
+    assert.equal(sentViaGmail.length, 1);
+
+    // 3. SMTP blocked (ECONNREFUSED) -> Brevo API 429 rate limit -> falls back to Gmail
+    const blockedSmtp = {
+      async sendMail() {
+        const err = new Error('connect ECONNREFUSED');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+    };
+    const rateLimitedApiFetch = async () =>
+      new Response(JSON.stringify({ message: 'Too many requests' }), { status: 429 });
+
+    const res3 = await sendEmail(
+      {
+        to: ['bob@dept.edu'],
+        subject: 'Chain test',
+        message: 'Triple fallback',
+        files: [{ originalname: 'link.bin', size: 100, buffer: Buffer.from('x') }],
+        downloadUrl: 'https://oxysend.example/d/token123',
+      },
+      {
+        transporter: blockedSmtp,
+        mode: 'smtp',
+        brevoApiKey: 'key',
+        fetchImpl: rateLimitedApiFetch,
+        gmailUser: 'oxysend.backup@gmail.com',
+        gmailAppPass: 'abcdefghijklmnop',
+        gmailTransporter: fakeGmailTransporter,
+      }
+    );
+
+    assert.equal(res3.mode, 'gmail');
+    assert.equal(sentViaGmail.length, 2);
+    assert.equal(sentViaGmail[1].attachments, undefined);
+  } finally {
+    if (prevFrom === undefined) delete process.env.MAIL_FROM;
+    else process.env.MAIL_FROM = prevFrom;
+  }
+
+  // 4. getDeliveryMode() returns 'gmail' when only GMAIL_* env vars are set
+  const envBackup = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
+    MAIL_TRANSPORT: process.env.MAIL_TRANSPORT,
+    GMAIL_USER: process.env.GMAIL_USER,
+    GMAIL_APP_PASS: process.env.GMAIL_APP_PASS,
+  };
+  try {
+    delete process.env.SMTP_HOST;
+    delete process.env.SMTP_USER;
+    delete process.env.SMTP_PASS;
+    delete process.env.BREVO_API_KEY;
+    delete process.env.MAIL_TRANSPORT;
+    process.env.GMAIL_USER = 'oxysend.backup@gmail.com';
+    process.env.GMAIL_APP_PASS = 'abcd efgh ijkl mnop';
+    assert.equal(getDeliveryMode(), 'gmail');
+  } finally {
+    for (const [key, val] of Object.entries(envBackup)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
   }
 });

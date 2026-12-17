@@ -614,12 +614,13 @@ if (require.main === module) {
 
   const server = app.listen(port, async () => {
     const mode = getDeliveryMode();
-    const label =
-      mode === 'smtp'
-        ? 'SMTP configured'
-        : mode === 'brevo-api'
-          ? 'Brevo HTTPS API configured'
-          : 'Test preview mode (Ethereal)';
+    const modeLabels = {
+      smtp: 'SMTP configured',
+      'brevo-api': 'Brevo HTTPS API configured',
+      gmail: 'Gmail SMTP configured',
+      preview: 'Test preview mode (Ethereal)',
+    };
+    const label = modeLabels[mode] || modeLabels.preview;
 
     console.log(`OxySend running at http://localhost:${port} [${label} | storage: ${storage.driver}]`);
     if (hasSmtpConfig()) {
