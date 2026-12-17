@@ -14,8 +14,9 @@
                        .__.'                                             
 ```
 ![Node.js](https://img.shields.io/badge/Node.js-24-000000?style=flat&logo=nodedotjs&logoColor=white)
+
 ![Auth](https://img.shields.io/badge/Login-Not%20Required-ffffff?style=flat)
-![Max Upload](https://img.shields.io/badge/Max%20Upload-500%20MB-000000?style=flat)
+
 ![Storage](https://img.shields.io/badge/Storage-B2%20%7C%20R2%20%7C%20Local-000000?style=flat)
 
 Send files to any email address with zero login required.
@@ -31,6 +32,8 @@ OxySend opens straight to three fields:
 3. **Files to send** — drag-and-drop or browse up to 20 files (`500 MB` total) with immediate per-file upload progress bars so clicking **Send email** dispatches right away.
 
 
+<br>
+
 ## How Delivery Works
 
 ### Hybrid Attachment & Link Routing
@@ -44,7 +47,7 @@ OxySend supports three delivery transports in `src/mailer.js`:
 3. **Gmail SMTP Fallback** (`GMAIL_USER`, `GMAIL_APP_PASS`) — automatically catches Brevo API errors (`401`/`403`, `429`, `5xx`, or timeouts).
 4. **Ethereal Test Preview** — enabled automatically when no mail credentials are configured.
 
-
+<br>
 
 ## Getting Started (Local)
 
@@ -114,7 +117,7 @@ docker build -t oxysend .
 docker run -p 3000:3000 --env-file .env oxysend
 ```
 
-
+<br>
 
 ## Tests & Safety Guards
 
