@@ -179,8 +179,15 @@ async function verifySmtpConnection() {
   return { configured: true, ok: true, mode: 'smtp' };
 }
 
+function buildDefaultSubject(files) {
+  if (!Array.isArray(files) || files.length === 0) return 'Shared files';
+  const first = files[0].originalname || 'file';
+  if (files.length === 1) return first;
+  return `${first} + ${files.length - 1} more`;
+}
+
 function buildEmailContent({ subject, message, files, downloadUrl = null, expiresAt = null }) {
-  const cleanSubject = (subject || '').trim() || 'Files sent via OxySend';
+  const cleanSubject = (subject || '').trim() || buildDefaultSubject(files);
   const cleanMessage = (message || '').trim();
 
   const fileLines = files.map((file) => `- ${file.originalname} (${formatBytes(file.size)})`);
@@ -192,53 +199,38 @@ function buildEmailContent({ subject, message, files, downloadUrl = null, expire
   }
   if (downloadUrl) {
     textParts.push(
-      `Download your files (${files.length}): ${downloadUrl}` +
-      (expiryText ? `\nLink expires: ${expiryText}` : '')
+      `Download link: ${downloadUrl}` +
+      (expiryText ? `\nExpires: ${expiryText}` : '')
     );
   }
   textParts.push(`Files (${files.length}):\n${fileLines.join('\n')}`);
-  textParts.push('Sent with OxySend.');
 
   const safeMessageHtml = cleanMessage
-    ? `<p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:#18181b;white-space:pre-wrap;">${escapeHtml(cleanMessage)}</p>`
+    ? `<p style="margin:0 0 14px;white-space:pre-wrap;word-break:break-word;">${escapeHtml(cleanMessage)}</p>`
     : '';
 
-  const downloadBlockHtml = downloadUrl
-    ? `<div style="margin:0 0 22px;padding:16px;border-radius:10px;background:#f4f7ff;border:1px solid #dbeafe;">
-         <div style="font-size:13px;color:#1e3a8a;margin-bottom:10px;">
-           Your files are ready to download${expiryText ? ` (expires ${escapeHtml(expiryText)})` : ''}.
-         </div>
-         <a href="${escapeHtml(downloadUrl)}" style="display:inline-block;padding:10px 18px;border-radius:8px;background:#1d4ed8;color:#ffffff;font-size:14px;font-weight:600;text-decoration:none;">
-           Download files
-         </a>
-       </div>`
+  const downloadHtml = downloadUrl
+    ? `<p style="margin:0 0 14px;">` +
+      `Download link: <a href="${escapeHtml(downloadUrl)}">${escapeHtml(downloadUrl)}</a>` +
+      (expiryText ? `<br><span style="color:#666666;font-size:12px;">Expires ${escapeHtml(expiryText)}</span>` : '') +
+      `</p>`
     : '';
 
   const fileListHtml = files
     .map(
       (file) =>
-        `<li style="padding:8px 0;border-bottom:1px solid #eceae4;font-size:14px;color:#27272a;">` +
-        `<strong style="font-weight:600;">${escapeHtml(file.originalname)}</strong> ` +
-        `<span style="color:#71717a;">(${formatBytes(file.size)})</span>` +
-        `</li>`
+        `<li style="margin:0 0 4px;">${escapeHtml(file.originalname)} <span style="color:#666666;">(${formatBytes(file.size)})</span></li>`
     )
     .join('');
 
   const html = `
-    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f7f6f2;padding:32px 16px;">
-      <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e4e2dc;border-radius:12px;padding:28px;">
-        <div style="font-size:13px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:#0f62fe;margin-bottom:14px;">
-          OxySend
-        </div>
-        ${safeMessageHtml}
-        ${downloadBlockHtml}
-        <div style="font-size:13px;font-weight:600;color:#52525b;margin-bottom:8px;">
-          ${downloadUrl ? 'Included files' : 'Attachments'} (${files.length})
-        </div>
-        <ul style="list-style:none;padding:0;margin:0;">
-          ${fileListHtml}
-        </ul>
-      </div>
+    <div style="font-family:Consolas,'Courier New',monospace;font-size:14px;line-height:1.55;">
+      ${safeMessageHtml}
+      ${downloadHtml}
+      <div style="margin:0 0 6px;font-weight:700;">Files (${files.length}):</div>
+      <ul style="margin:0;padding-left:18px;">
+        ${fileListHtml}
+      </ul>
     </div>
   `.trim();
 

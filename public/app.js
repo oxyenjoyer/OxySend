@@ -130,7 +130,7 @@ function renderRecipients() {
   recipientCountEl.textContent =
     recipients.length > 0
       ? `${recipients.length} / ${maxRecipients} added`
-      : 'Any domain, comma or Enter to add';
+      : 'Enter to add';
 }
 
 function addRecipientsFromText(rawText) {
