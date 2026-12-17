@@ -32,9 +32,10 @@ function readNonNegativeNumber(envName, fallback) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function getBaseUrl(req) {
-  if (process.env.BASE_URL && /^https?:\/\//i.test(process.env.BASE_URL.trim())) {
-    return process.env.BASE_URL.trim().replace(/\/+$/, '');
+function getBaseUrl(req, explicitBaseUrl) {
+  const configured = explicitBaseUrl !== undefined ? explicitBaseUrl : process.env.BASE_URL;
+  if (configured && /^https?:\/\//i.test(String(configured).trim())) {
+    return String(configured).trim().replace(/\/+$/, '');
   }
   const host = req.get('host');
   return `${req.protocol}://${host}`;
@@ -150,6 +151,12 @@ function createApp(options = {}) {
       maxFiles,
       maxRecipients,
     });
+  });
+
+  // Lightweight keep-alive endpoint (supports GET/HEAD) with zero storage API calls.
+  app.get('/api/ping', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ts: Date.now() });
   });
 
   app.get('/api/health', async (_req, res) => {
@@ -337,7 +344,7 @@ function createApp(options = {}) {
           ttlHours: linkTtlHours,
           preserveSource: !isMultipart && stagedIds.length > 0,
         });
-        const downloadUrl = `${getBaseUrl(req)}/d/${batch.token}`;
+        const downloadUrl = `${getBaseUrl(req, options.baseUrl)}/d/${batch.token}`;
 
         try {
           const result = await emailSender({

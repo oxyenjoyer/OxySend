@@ -17,6 +17,9 @@
 ![Auth](https://img.shields.io/badge/Login-Not%20Required-ffffff?style=flat)
 ![Storage](https://img.shields.io/badge/Storage-B2%20%7C%20R2%20%7C%20Local-000000?style=flat)
 
+**Live site:** [https://oxysend.onrender.com](https://oxysend.onrender.com)  
+**Repository:** [https://github.com/oxyenjoyer/OxySend](https://github.com/oxyenjoyer/OxySend)
+
 Send files to any email address with zero login required.
 
 
@@ -51,7 +54,7 @@ OxySend supports three delivery transports in `src/mailer.js`:
 
 1. **Clone the repository:**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/oxyenjoyer/OxySend.git
    cd OxySend
    ```
 
@@ -130,3 +133,4 @@ Built-in protections in `server.js`, `src/quota.js`, and `src/storage.js`:
 - Per-IP rate limiting on uploads and sends (`TRUST_PROXY=true` supported behind reverse proxies)
 - Immediate temp-file cleanup on aborted uploads and retry preservation on transient mail errors
 - Path-traversal filename sanitization and CRLF email header-injection rejection
+- Lightweight `GET /api/ping` keep-alive endpoint (`0` cloud storage API calls) and `GET /api/health` status check

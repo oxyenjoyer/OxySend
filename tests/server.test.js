@@ -27,6 +27,7 @@ async function startTestServer(options = {}) {
     rateLimitMax: 100,
     storageDir,
     storageDriver: 'local',
+    baseUrl: '',
     ...options,
   });
 
@@ -372,6 +373,15 @@ test('GET /api/health returns quota and storage status with security headers', a
     assert.equal(body.dailyEmailRemaining, 250);
     assert.equal(body.maxStorageMb, 4096);
     assert.equal(typeof body.storageUsedMb, 'number');
+
+    const pingGet = await fetch(`${ctx.baseUrl}/api/ping`);
+    assert.equal(pingGet.status, 200);
+    const pingBody = await pingGet.json();
+    assert.equal(pingBody.ok, true);
+    assert.equal(typeof pingBody.ts, 'number');
+
+    const pingHead = await fetch(`${ctx.baseUrl}/api/ping`, { method: 'HEAD' });
+    assert.equal(pingHead.status, 200);
   } finally {
     await ctx.close();
   }
@@ -844,6 +854,7 @@ test('Brevo API error mapping, getDeliveryMode, and BASE_URL edge cases', async 
 
     const ctx = await startTestServer({
       directAttachMb: 0.0005,
+      baseUrl: undefined,
       sendEmail: async () => ({ messageId: 'ok', mode: 'brevo-api', previewUrl: null }),
     });
 
