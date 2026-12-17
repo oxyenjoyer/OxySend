@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { createApp } = require('../server');
-const { encodeContentDisposition } = require('../src/r2Storage');
+const { encodeContentDisposition, resolveS3Config } = require('../src/r2Storage');
 const {
   isValidEmail,
   parseRecipients,
@@ -26,6 +26,7 @@ async function startTestServer(options = {}) {
   const app = createApp({
     rateLimitMax: 100,
     storageDir,
+    storageDriver: 'local',
     ...options,
   });
 
@@ -1240,5 +1241,63 @@ test('Gmail fallback: strips spaces in App Password, handles 90-day Brevo 401 ex
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
     }
+  }
+});
+
+test('Backblaze B2 config normalization, region inference, and STORAGE_DRIVER=b2', async () => {
+  const b2Cfg = resolveS3Config({
+    endpoint: 's3.us-west-004.backblazeb2.com/',
+    bucket: 'oxysend-b2',
+    accessKeyId: 'b2-key',
+    secretAccessKey: 'b2-secret',
+  });
+  assert.equal(b2Cfg.driver, 'b2');
+  assert.equal(b2Cfg.endpoint, 'https://s3.us-west-004.backblazeb2.com');
+  assert.equal(b2Cfg.region, 'us-west-004');
+  assert.equal(b2Cfg.forcePathStyle, true);
+
+  const envBackup = {
+    B2_ENDPOINT: process.env.B2_ENDPOINT,
+    B2_BUCKET: process.env.B2_BUCKET,
+    B2_KEY_ID: process.env.B2_KEY_ID,
+    B2_APPLICATION_KEY: process.env.B2_APPLICATION_KEY,
+  };
+  try {
+    process.env.B2_ENDPOINT = 's3.eu-central-003.backblazeb2.com';
+    process.env.B2_BUCKET = 'eu-bucket';
+    process.env.B2_KEY_ID = 'key-id';
+    process.env.B2_APPLICATION_KEY = 'app-key';
+    const fromEnv = resolveS3Config();
+    assert.equal(fromEnv.driver, 'b2');
+    assert.equal(fromEnv.region, 'eu-central-003');
+    assert.equal(fromEnv.bucket, 'eu-bucket');
+  } finally {
+    for (const [key, val] of Object.entries(envBackup)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
+
+  const mockB2 = createMockR2Store();
+  const ctx = await startTestServer({
+    storageDriver: 'b2',
+    r2: {
+      endpoint: 's3.us-west-004.backblazeb2.com',
+      bucket: 'oxysend-b2',
+      accessKeyId: 'key',
+      secretAccessKey: 'secret',
+      s3Client: mockB2.s3Client,
+      uploadFn: mockB2.uploadFn,
+      getSignedUrlFn: mockB2.getSignedUrlFn,
+    },
+  });
+
+  try {
+    const cfg = await (await fetch(`${ctx.baseUrl}/api/config`)).json();
+    assert.equal(cfg.storageDriver, 'b2');
+    const health = await (await fetch(`${ctx.baseUrl}/api/health`)).json();
+    assert.equal(health.storageDriver, 'b2');
+  } finally {
+    await ctx.close();
   }
 });

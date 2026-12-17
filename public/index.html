@@ -22,7 +22,7 @@
         <h1>Send files to any email</h1>
       </div>
 
-      <form id="sendForm" class="form" novalidate>
+      <form id="sendForm" class="form" autocomplete="off" novalidate>
         <!-- Option 1: Recipient email(s) -->
         <div class="field-group">
           <div class="field-label-row">
@@ -56,15 +56,15 @@
           <div class="stacked-inputs">
             <input
               id="mailSubject"
-              name="subject"
               type="text"
+              autocomplete="off"
               maxlength="200"
               placeholder="Title / subject of the email"
             >
             <textarea
               id="mailMessage"
-              name="message"
               rows="3"
+              autocomplete="off"
               placeholder="Write a short message..."
             ></textarea>
           </div>

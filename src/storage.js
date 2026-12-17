@@ -380,11 +380,13 @@ function createLocalStorage(baseDir) {
 
 function createStorage(baseDir, options = {}) {
   const configuredDriver = (options.driver || process.env.STORAGE_DRIVER || '').trim().toLowerCase();
-  const useR2 =
+  const useCloudS3 =
     configuredDriver === 'r2' ||
+    configuredDriver === 'b2' ||
+    configuredDriver === 's3' ||
     (configuredDriver !== 'local' && (Boolean(options.r2) || hasR2Config()));
 
-  if (useR2) {
+  if (useCloudS3) {
     return createR2Storage(baseDir, options.r2);
   }
   return createLocalStorage(baseDir);

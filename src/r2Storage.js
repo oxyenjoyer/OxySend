@@ -61,13 +61,86 @@ function toNodeReadable(body) {
   return Readable.from(body);
 }
 
+function normalizeEndpoint(rawEndpoint, accountId) {
+  const trimmed = String(rawEndpoint || '').trim().replace(/\/+$/, '');
+  if (trimmed) {
+    return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  }
+  if (accountId) {
+    return `https://${String(accountId).trim()}.r2.cloudflarestorage.com`;
+  }
+  return '';
+}
+
+function inferRegionFromEndpoint(endpoint) {
+  const b2Match = String(endpoint || '').match(/s3\.([a-z0-9-]+)\.backblazeb2\.com/i);
+  if (b2Match) return b2Match[1].toLowerCase();
+  return 'auto';
+}
+
+function resolveS3Config(options = {}) {
+  const bucket = (
+    options.bucket ||
+    process.env.B2_BUCKET ||
+    process.env.S3_BUCKET ||
+    process.env.R2_BUCKET ||
+    ''
+  ).trim();
+
+  const accessKeyId = (
+    options.accessKeyId ||
+    process.env.B2_KEY_ID ||
+    process.env.S3_ACCESS_KEY_ID ||
+    process.env.R2_ACCESS_KEY_ID ||
+    ''
+  ).trim();
+
+  const secretAccessKey = (
+    options.secretAccessKey ||
+    process.env.B2_APPLICATION_KEY ||
+    process.env.S3_SECRET_ACCESS_KEY ||
+    process.env.R2_SECRET_ACCESS_KEY ||
+    ''
+  ).trim();
+
+  const accountId = (options.accountId || process.env.R2_ACCOUNT_ID || '').trim();
+  const rawEndpoint = options.endpoint
+    ? options.endpoint
+    : options.accountId
+      ? ''
+      : (process.env.B2_ENDPOINT || process.env.S3_ENDPOINT || process.env.R2_ENDPOINT);
+  const endpoint = normalizeEndpoint(rawEndpoint, accountId);
+
+  const region = (
+    options.region ||
+    (options.endpoint || options.accountId
+      ? ''
+      : (process.env.B2_REGION || process.env.S3_REGION || process.env.R2_REGION)) ||
+    inferRegionFromEndpoint(endpoint)
+  ).trim();
+
+  const isB2 = /backblazeb2\.com/i.test(endpoint);
+  const isR2 = /r2\.cloudflarestorage\.com/i.test(endpoint);
+  const forcePathStyle =
+    options.forcePathStyle ??
+    (process.env.S3_FORCE_PATH_STYLE === 'true' || isB2);
+
+  const driver = isB2 ? 'b2' : isR2 ? 'r2' : 's3';
+
+  return {
+    driver,
+    bucket,
+    accessKeyId,
+    secretAccessKey,
+    endpoint,
+    region,
+    forcePathStyle,
+  };
+}
+
 function hasR2Config() {
-  return Boolean(
-    process.env.R2_BUCKET &&
-    process.env.R2_ACCESS_KEY_ID &&
-    process.env.R2_SECRET_ACCESS_KEY &&
-    (process.env.R2_ACCOUNT_ID || process.env.R2_ENDPOINT)
-  );
+  const cfg = resolveS3Config();
+  return Boolean(cfg.bucket && cfg.accessKeyId && cfg.secretAccessKey && cfg.endpoint);
 }
 
 function createR2Storage(baseDir, r2Options = {}) {
@@ -75,21 +148,20 @@ function createR2Storage(baseDir, r2Options = {}) {
   const tmpDir = path.join(rootDir, 'tmp');
   fs.mkdirSync(tmpDir, { recursive: true });
 
-  const bucket = r2Options.bucket || process.env.R2_BUCKET;
-  const accountId = r2Options.accountId || process.env.R2_ACCOUNT_ID;
-  const endpoint =
-    r2Options.endpoint ||
-    process.env.R2_ENDPOINT ||
-    `https://${accountId}.r2.cloudflarestorage.com`;
+  const cfg = resolveS3Config(r2Options);
+  const bucket = cfg.bucket;
 
   const client =
     r2Options.s3Client ||
     new S3Client({
-      region: 'auto',
-      endpoint,
+      region: cfg.region,
+      endpoint: cfg.endpoint,
+      forcePathStyle: cfg.forcePathStyle,
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       credentials: {
-        accessKeyId: r2Options.accessKeyId || process.env.R2_ACCESS_KEY_ID,
-        secretAccessKey: r2Options.secretAccessKey || process.env.R2_SECRET_ACCESS_KEY,
+        accessKeyId: cfg.accessKeyId,
+        secretAccessKey: cfg.secretAccessKey,
       },
     });
 
@@ -468,7 +540,7 @@ function createR2Storage(baseDir, r2Options = {}) {
   }
 
   return {
-    driver: 'r2',
+    driver: cfg.driver,
     rootDir,
     tmpDir,
     removeTempFiles,
@@ -489,5 +561,6 @@ function createR2Storage(baseDir, r2Options = {}) {
 module.exports = {
   createR2Storage,
   hasR2Config,
+  resolveS3Config,
   encodeContentDisposition,
 };

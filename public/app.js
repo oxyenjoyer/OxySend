@@ -563,6 +563,17 @@ window.addEventListener('pagehide', () => {
   }
 });
 
+// Clear any values restored from browser back/forward cache.
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) {
+    form.reset();
+    recipients = [];
+    fileEntries = [];
+    renderRecipients();
+    renderAllFileRows();
+  }
+});
+
 dropzone.addEventListener('dragover', (event) => {
   event.preventDefault();
   dropzone.classList.add('dragging');

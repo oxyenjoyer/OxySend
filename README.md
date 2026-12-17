@@ -1,67 +1,145 @@
-# OxySend
+```text
+   ___             _  _    ___                       _   
+  / _ \   __ __   | || |  / __|    ___    _ _     __| |  
+ | (_) |  \ \ /    \_, |  \__ \   / -_)  | ' \   / _` |  
+  \___/   /_\_\   _|__/   |___/   \___|  |_||_|  \__,_|  
+_|"""""|_|"""""|_| """"|_|"""""|_|"""""|_|"""""|_|"""""| 
+"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-' 
+```
+![Node.js](https://img.shields.io/badge/Node.js-24-000000?style=flat&logo=nodedotjs&logoColor=white)
+![Auth](https://img.shields.io/badge/Login-Not%20Required-ffffff?style=flat)
+![Max Upload](https://img.shields.io/badge/Max%20Upload-500%20MB-000000?style=flat)
+![Storage](https://img.shields.io/badge/Storage-B2%20%7C%20R2%20%7C%20Local-000000?style=flat)
 
-Send files to one or more email addresses with zero login required. Open the page, enter recipients, add a title/message, drop files (up to 500 MB), and send.
+Send files to any email address with zero login required.
 
-## How delivery works
+---
 
-- **Files up to 15 MB total (safe extensions):** Sent directly as email attachments and temporary uploads are deleted immediately.
-- **Files over 15 MB (up to 500 MB) or script/executable extensions:** Stored temporarily for 24 hours and delivered as a download link (`/d/<token>`). Expired batches are automatically deleted.
-- **Multiple recipients:** Enter comma/space-separated addresses across any domain or subdomain (e.g. `alex@company.io, team@mail.dept.edu`).
+## Overview
 
-## Quick start
+OxySend opens straight to three fields:
 
+1. **Recipient email(s)** — multi-recipient chip input supporting any domain and multi-level subdomains (up to 10 recipients per send).
+2. **Title & message** — optional subject and note.
+3. **Files to send** — drag-and-drop or browse up to 20 files (`500 MB` total) with immediate per-file upload progress bars so clicking **Send email** dispatches right away.
+
+---
+
+## How Delivery Works
+
+### Hybrid Attachment & Link Routing
+- **Up to `15 MB` total (safe extensions):** Sent directly as email attachments and temporary files are removed immediately.
+- **Over `15 MB` (up to `500 MB`) or blocked script/executable extensions:** Stored temporarily with a **24-hour** expiration and delivered as a `/d/<token>` download link (with individual file downloads and streaming **Download all (.zip)** for multi-file batches).
+
+### Mail Fallback Chain
+OxySend supports three delivery transports in `src/mailer.js`:
+1. **Brevo HTTPS v3 API** (`BREVO_API_KEY`) — bypasses hosts that block outbound SMTP port `587`.
+2. **Brevo / Custom SMTP** (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`) — falls back to Brevo API on network/port blocks.
+3. **Gmail SMTP Fallback** (`GMAIL_USER`, `GMAIL_APP_PASS`) — automatically catches Brevo API errors (`401`/`403`, `429`, `5xx`, or timeouts).
+4. **Ethereal Test Preview** — enabled automatically when no mail credentials are configured.
+
+---
+
+## Getting Started (Local)
+
+1. **Clone the repository:**
+   ```bash
+   git clone <your-repo-url>
+   cd OxySend
+   ```
+
+2. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+
+3. **Create a `.env` file** in the project root (optional if you just want to test in Ethereal preview mode with local storage):
+   ```env
+   PORT=3000
+   BASE_URL=
+   TRUST_PROXY=false
+
+   # Mail transport (leave blank for local Ethereal preview mode)
+   SMTP_HOST=
+   SMTP_PORT=587
+   SMTP_SECURE=false
+   SMTP_USER=
+   SMTP_PASS=
+
+   BREVO_API_KEY=
+   MAIL_TRANSPORT=
+
+   GMAIL_USER=
+   GMAIL_APP_PASS=
+
+   MAIL_FROM="OxySend <you@example.com>"
+
+   # Storage: 'local' (default), 'b2', 'r2', or 's3'
+   STORAGE_DRIVER=local
+
+   B2_ENDPOINT=
+   B2_BUCKET=
+   B2_KEY_ID=
+   B2_APPLICATION_KEY=
+   B2_REGION=
+
+   R2_ACCOUNT_ID=
+   R2_ACCESS_KEY_ID=
+   R2_SECRET_ACCESS_KEY=
+   R2_BUCKET=
+
+   # Limits & safety guards
+   MAX_TOTAL_MB=500
+   DIRECT_ATTACH_MB=15
+   LINK_TTL_HOURS=24
+   DAILY_EMAIL_LIMIT=250
+   MAX_STORAGE_MB=4096
+   ```
+
+4. **Start the server:**
+   ```bash
+   npm start
+   ```
+   Open `http://localhost:3000` in your browser. For auto-reload during development, use `npm run dev`.
+
+### Optional: Run with Docker
 ```bash
-npm install
-npm start
+docker build -t oxysend .
+docker run -p 3000:3000 --env-file .env oxysend
 ```
 
-Open `http://localhost:3000` in your browser. Without `.env` SMTP settings, OxySend runs in **test preview mode** using Ethereal and provides a preview link for every email sent.
+---
 
-## Connecting Brevo for real email delivery
+## API Endpoints
 
-1. Create a free account at [Brevo](https://www.brevo.com).
-2. Verify your sender email under **Senders, Domains & IPs -> Senders**.
-3. Go to **SMTP & API -> SMTP** and copy your SMTP login (`SMTP_USER`) and SMTP key (`SMTP_PASS`).
-4. Create `.env` and fill in:
+```text
+GET    /api/config                Active mode, storage driver, and upload/recipient limits
+GET    /api/health                Health status, storage usage, and remaining daily email quota
 
-```env
-PORT=3000
-SMTP_HOST=smtp-relay.brevo.com
-SMTP_PORT=587
-SMTP_SECURE=false
-SMTP_USER=your-brevo-smtp-login
-SMTP_PASS=your-brevo-smtp-key
-MAIL_FROM="OxySend <your-verified-sender@example.com>"
-MAX_TOTAL_MB=500
-DIRECT_ATTACH_MB=15
-LINK_TTL_HOURS=24
-DAILY_EMAIL_LIMIT=250
-MAX_STORAGE_MB=4096
+POST   /api/uploads               Stage a single file immediately (returns upload id)
+DELETE /api/uploads/:id           Remove a staged file before sending
+
+POST   /api/send                  Send email via JSON { to, subject, message, uploadIds }
+                                  or multipart/form-data { to, subject, message, files }
+
+GET    /api/batches/:token        Batch metadata, expiry timestamp, and file list
+GET    /d/:token                  Recipient download page
+GET    /d/:token/files/:fileId    Download a single file (or 302 presigned redirect on B2/R2)
+GET    /d/:token/zip              Stream all files in a batch as a .zip archive
 ```
 
-When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). If your cloud host blocks outbound SMTP port `587`, add `BREVO_API_KEY` (a Brevo v3 API key from **SMTP & API -> API Keys**) and OxySend will automatically use or fall back to Brevo's HTTPS API. You can also set `GMAIL_USER` and `GMAIL_APP_PASS` (a 16-character Google App Password) as an automatic fallback if Brevo's API key ever expires after 90 days of inactivity. Health monitoring is available at `GET /api/health`, and a production `Dockerfile` is included.
+---
 
-## Public deployment & Cloudflare R2 storage
+## Tests & Safety Guards
 
-By default, files are stored in the local `storage/` folder (`STORAGE_DRIVER=local`). For public cloud deployments where the server has no persistent disk, configure **Cloudflare R2** (10 GB free, $0 egress):
-
-1. Create a bucket in **Cloudflare Dashboard -> R2 Object Storage** (e.g., `oxysend-files`).
-2. *(Recommended)* Under **Bucket Settings -> Object lifecycle rules**, add a rule to delete objects after **1 day** as a safety net.
-3. Under **R2 -> Manage R2 API Tokens**, create an **Object Read & Write** token scoped to your bucket and copy the **Account ID**, **Access Key ID**, and **Secret Access Key**.
-4. Set these environment variables on your host:
-
-```env
-STORAGE_DRIVER=r2
-R2_ACCOUNT_ID=your-cloudflare-account-id
-R2_ACCESS_KEY_ID=your-r2-access-key-id
-R2_SECRET_ACCESS_KEY=your-r2-secret-access-key
-R2_BUCKET=oxysend-files
-```
-
-When `R2_*` credentials are set, OxySend streams uploads straight into R2, removes temporary local buffers immediately, serves individual downloads via 5-minute presigned R2 URLs, and streams multi-file `.zip` downloads from R2.
-
-## Tests
-
+Run the automated test suite (`node --test`):
 ```bash
 npm test
 ```
+
+Built-in protections in `server.js`, `src/quota.js`, and `src/storage.js`:
+- Persistent UTC daily recipient limit (`DAILY_EMAIL_LIMIT`, default `250`)
+- Total bucket/disk storage ceiling (`MAX_STORAGE_MB`, default `4096 MB`)
+- Per-IP rate limiting on uploads and sends (`TRUST_PROXY=true` supported behind reverse proxies)
+- Immediate temp-file cleanup on aborted uploads and retry preservation on transient mail errors
+- Path-traversal filename sanitization and CRLF email header-injection rejection
