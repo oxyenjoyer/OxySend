@@ -166,6 +166,12 @@ function createR2Storage(baseDir, r2Options = {}) {
     });
 
   const signGetUrl = r2Options.getSignedUrlFn || getSignedUrl;
+  const usageCacheTtlMs = r2Options.usageCacheTtlMs ?? 5 * 60 * 1000;
+  const knownPrefixes = new Map();
+  let cachedR2Bytes = null;
+  let cachedR2UpdatedAt = 0;
+  let inFlightUsageRefresh = null;
+
   const uploadObject =
     r2Options.uploadFn ||
     (async ({ Key, Body, ContentType }) => {
@@ -175,6 +181,12 @@ function createR2Storage(baseDir, r2Options = {}) {
       });
       await uploader.done();
     });
+
+  function adjustCachedBytes(delta) {
+    if (cachedR2Bytes !== null) {
+      cachedR2Bytes = Math.max(0, cachedR2Bytes + delta);
+    }
+  }
 
   async function removeTempFiles(files) {
     if (!Array.isArray(files)) return;
@@ -235,12 +247,12 @@ function createR2Storage(baseDir, r2Options = {}) {
     return items;
   }
 
-  async function deletePrefix(prefix) {
-    const objects = await listObjects(prefix);
-    if (objects.length === 0) return 0;
+  async function deleteKeys(keys) {
+    const uniqueKeys = [...new Set((keys || []).filter(Boolean))];
+    if (uniqueKeys.length === 0) return 0;
 
-    for (let i = 0; i < objects.length; i += 1000) {
-      const chunk = objects.slice(i, i + 1000).map((obj) => ({ Key: obj.Key }));
+    for (let i = 0; i < uniqueKeys.length; i += 1000) {
+      const chunk = uniqueKeys.slice(i, i + 1000).map((Key) => ({ Key }));
       await client.send(
         new DeleteObjectsCommand({
           Bucket: bucket,
@@ -248,7 +260,31 @@ function createR2Storage(baseDir, r2Options = {}) {
         })
       );
     }
-    return objects.length;
+    return uniqueKeys.length;
+  }
+
+  async function deletePrefix(prefix) {
+    const objects = await listObjects(prefix);
+    if (objects.length === 0) return 0;
+    return deleteKeys(objects.map((obj) => obj.Key));
+  }
+
+  async function deleteGroupPrefix(prefix, extractMetaKeys) {
+    const tracked = knownPrefixes.get(prefix);
+    if (tracked) {
+      knownPrefixes.delete(prefix);
+      adjustCachedBytes(-tracked.bytes);
+      return deleteKeys(tracked.keys);
+    }
+
+    const meta = await getJson(`${prefix}meta.json`).catch(() => null);
+    if (meta) {
+      const keys = extractMetaKeys(meta);
+      adjustCachedBytes(-(Number(meta.totalBytes || meta.size) || 0));
+      return deleteKeys(keys);
+    }
+
+    return deletePrefix(prefix);
   }
 
   async function getObjectStream(key) {
@@ -288,8 +324,14 @@ function createR2Storage(baseDir, r2Options = {}) {
         expiresAt,
       };
       await putJson(`${prefix}meta.json`, meta);
+      knownPrefixes.set(prefix, {
+        keys: [key, `${prefix}meta.json`],
+        bytes: Number(file.size) || 0,
+      });
+      adjustCachedBytes(Number(file.size) || 0);
       return meta;
     } catch (err) {
+      knownPrefixes.delete(prefix);
       await deletePrefix(prefix).catch(() => {});
       throw err;
     } finally {
@@ -299,7 +341,11 @@ function createR2Storage(baseDir, r2Options = {}) {
 
   async function deleteStagedFile(id) {
     if (!TOKEN_RE.test(String(id || ''))) return false;
-    const count = await deletePrefix(`staged/${id}/`);
+    const prefix = `staged/${id}/`;
+    const count = await deleteGroupPrefix(prefix, (meta) => [
+      meta.key || `${prefix}${path.basename(meta.storedName || '')}`,
+      `${prefix}meta.json`,
+    ]);
     return count > 0;
   }
 
@@ -415,8 +461,14 @@ function createR2Storage(baseDir, r2Options = {}) {
       };
 
       await putJson(`${prefix}meta.json`, meta);
+      knownPrefixes.set(prefix, {
+        keys: [...savedFiles.map((f) => f.key), `${prefix}meta.json`],
+        bytes: totalBytes,
+      });
+      adjustCachedBytes(totalBytes);
       return meta;
     } catch (err) {
+      knownPrefixes.delete(prefix);
       await deletePrefix(prefix).catch(() => {});
       throw err;
     }
@@ -424,7 +476,11 @@ function createR2Storage(baseDir, r2Options = {}) {
 
   async function deleteBatch(token) {
     if (!TOKEN_RE.test(String(token || ''))) return;
-    await deletePrefix(`batches/${token}/`);
+    const prefix = `batches/${token}/`;
+    await deleteGroupPrefix(prefix, (meta) => [
+      ...(Array.isArray(meta.files) ? meta.files.map((f) => f.key).filter(Boolean) : []),
+      `${prefix}meta.json`,
+    ]);
   }
 
   async function getBatch(token) {
@@ -454,7 +510,34 @@ function createR2Storage(baseDir, r2Options = {}) {
     return { type: 'redirect', url };
   }
 
-  async function getStorageUsageBytes() {
+  async function refreshR2UsageBytes() {
+    if (inFlightUsageRefresh) return inFlightUsageRefresh;
+
+    inFlightUsageRefresh = (async () => {
+      try {
+        const [stagedObjs, batchObjs] = await Promise.all([
+          listObjects('staged/'),
+          listObjects('batches/'),
+        ]);
+        const r2Bytes = [...stagedObjs, ...batchObjs].reduce(
+          (sum, obj) => sum + (Number(obj.Size) || 0),
+          0
+        );
+        cachedR2Bytes = r2Bytes;
+        cachedR2UpdatedAt = Date.now();
+        return r2Bytes;
+      } catch (err) {
+        console.warn('Could not refresh cloud storage usage:', err.message);
+        return cachedR2Bytes ?? 0;
+      } finally {
+        inFlightUsageRefresh = null;
+      }
+    })();
+
+    return inFlightUsageRefresh;
+  }
+
+  async function getStorageUsageBytes(usageOptions = {}) {
     let localTmpBytes = 0;
     try {
       const tmpEntries = await fsp.readdir(tmpDir, { withFileTypes: true });
@@ -467,20 +550,33 @@ function createR2Storage(baseDir, r2Options = {}) {
       // Ignore missing tmp dir.
     }
 
-    const [stagedObjs, batchObjs] = await Promise.all([
-      listObjects('staged/'),
-      listObjects('batches/'),
-    ]);
-    const r2Bytes = [...stagedObjs, ...batchObjs].reduce(
-      (sum, obj) => sum + (Number(obj.Size) || 0),
-      0
-    );
+    if (usageOptions.allowStale) {
+      return localTmpBytes + (cachedR2Bytes ?? 0);
+    }
+
+    const cacheFresh =
+      usageCacheTtlMs > 0 &&
+      cachedR2Bytes !== null &&
+      Date.now() - cachedR2UpdatedAt < usageCacheTtlMs;
+
+    if (cacheFresh) {
+      return localTmpBytes + cachedR2Bytes;
+    }
+
+    const r2Bytes = await refreshR2UsageBytes();
     return localTmpBytes + r2Bytes;
   }
 
   async function cleanupExpiredPrefix(prefix, now) {
     let removed = 0;
-    const objs = await listObjects(prefix);
+    let objs;
+    try {
+      objs = await listObjects(prefix);
+    } catch (err) {
+      console.warn(`Could not list ${prefix} during cleanup:`, err.message);
+      return 0;
+    }
+
     const groups = new Map();
 
     for (const obj of objs) {
@@ -488,9 +584,10 @@ function createR2Storage(baseDir, r2Options = {}) {
       if (parts.length < 3) continue;
       const id = parts[1];
       if (!groups.has(id)) {
-        groups.set(id, { hasMeta: false, latestModified: 0 });
+        groups.set(id, { hasMeta: false, latestModified: 0, keys: [] });
       }
       const group = groups.get(id);
+      group.keys.push(obj.Key);
       if (parts[2] === 'meta.json') group.hasMeta = true;
       const mtime = obj.LastModified ? new Date(obj.LastModified).getTime() : 0;
       if (mtime > group.latestModified) group.latestModified = mtime;
@@ -501,11 +598,14 @@ function createR2Storage(baseDir, r2Options = {}) {
       if (info.hasMeta) {
         const meta = await getJson(`${groupPrefix}meta.json`).catch(() => null);
         if (!meta || typeof meta.expiresAt !== 'number' || now > meta.expiresAt) {
-          await deletePrefix(groupPrefix);
+          knownPrefixes.delete(groupPrefix);
+          await deleteKeys(info.keys);
+          adjustCachedBytes(-(Number(meta?.totalBytes || meta?.size) || 0));
           removed += 1;
         }
       } else if (info.latestModified && now - info.latestModified > 60 * 60 * 1000) {
-        await deletePrefix(groupPrefix);
+        knownPrefixes.delete(groupPrefix);
+        await deleteKeys(info.keys);
         removed += 1;
       }
     }

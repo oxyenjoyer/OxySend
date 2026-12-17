@@ -1312,3 +1312,80 @@ test('Backblaze B2 config normalization, region inference, and STORAGE_DRIVER=b2
     await ctx.close();
   }
 });
+
+test('B2/R2 Class C minimization: /api/health makes 0 ListObjects calls, deletes skip ListObjects, and cap errors fail gracefully', async () => {
+  const mockB2 = createMockR2Store();
+  let listCalls = 0;
+  let throwListError = false;
+
+  const countingS3Client = {
+    async send(command) {
+      if (command.constructor.name === 'ListObjectsV2Command') {
+        listCalls += 1;
+        if (throwListError) {
+          const err = new Error('Daily Class C transaction cap exceeded');
+          err.name = 'AccessDenied';
+          throw err;
+        }
+      }
+      return mockB2.s3Client.send(command);
+    },
+  };
+
+  const ctx = await startTestServer({
+    storageDriver: 'b2',
+    r2: {
+      endpoint: 's3.eu-central-003.backblazeb2.com',
+      bucket: 'oxysend-b2',
+      accessKeyId: 'key',
+      secretAccessKey: 'secret',
+      s3Client: countingS3Client,
+      uploadFn: mockB2.uploadFn,
+      getSignedUrlFn: mockB2.getSignedUrlFn,
+      usageCacheTtlMs: 60_000,
+    },
+    sendEmail: async () => ({ messageId: 'ok', mode: 'brevo-api', previewUrl: null }),
+  });
+
+  try {
+    // 1. Repeated /api/health checks must make ZERO ListObjectsV2 calls
+    for (let i = 0; i < 5; i += 1) {
+      const res = await fetch(`${ctx.baseUrl}/api/health`);
+      assert.equal(res.status, 200);
+    }
+    assert.equal(listCalls, 0);
+
+    // 2. Uploading 3 files sequentially only runs ListObjectsV2 once (2 calls: staged/ + batches/) due to 60s cache
+    const uploadedIds = [];
+    for (let i = 0; i < 3; i += 1) {
+      const f = new FormData();
+      f.append('file', new Blob(['hello'], { type: 'text/plain' }), `f${i}.txt`);
+      const up = await (await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: f })).json();
+      assert.equal(up.ok, true);
+      uploadedIds.push(up.id);
+    }
+    assert.equal(listCalls, 2);
+
+    // 3. Deleting staged file & sending batch must make ZERO additional ListObjectsV2 calls
+    await fetch(`${ctx.baseUrl}/api/uploads/${uploadedIds[0]}`, { method: 'DELETE' });
+    await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: 'a@company.io', uploadIds: uploadedIds.slice(1) }),
+    });
+    assert.equal(listCalls, 2);
+
+    // 4. Even when B2 rejects ListObjectsV2 (Class C cap reached), /api/health still returns 200 and uploads work
+    throwListError = true;
+    const healthRes = await fetch(`${ctx.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+
+    await ctx.storage.cleanupExpiredBatches();
+    const fExtra = new FormData();
+    fExtra.append('file', new Blob(['extra'], { type: 'text/plain' }), 'extra.txt');
+    const upExtra = await fetch(`${ctx.baseUrl}/api/uploads`, { method: 'POST', body: fExtra });
+    assert.equal(upExtra.status, 200);
+  } finally {
+    await ctx.close();
+  }
+});

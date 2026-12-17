@@ -162,7 +162,7 @@ function createApp(options = {}) {
   app.get('/api/health', async (_req, res) => {
     try {
       const [usedBytes, quotaStatus] = await Promise.all([
-        storage.getStorageUsageBytes(),
+        storage.getStorageUsageBytes({ allowStale: true }),
         quota.getStatus(),
       ]);
       res.json({
@@ -358,7 +358,9 @@ function createApp(options = {}) {
 
           await quota.recordSend(recipients.length);
           if (stagedIds.length > 0) {
-            await storage.deleteStagedFiles(stagedIds);
+            await storage.deleteStagedFiles(stagedIds).catch((cleanupErr) => {
+              console.warn('Staged cleanup warning:', cleanupErr.message);
+            });
           }
 
           return res.json({
@@ -374,7 +376,7 @@ function createApp(options = {}) {
             previewUrl: result.previewUrl,
           });
         } catch (err) {
-          await storage.deleteBatch(batch.token);
+          await storage.deleteBatch(batch.token).catch(() => {});
           throw err;
         }
       }
@@ -389,7 +391,9 @@ function createApp(options = {}) {
 
         await quota.recordSend(recipients.length);
         if (stagedIds.length > 0) {
-          await storage.deleteStagedFiles(stagedIds);
+          await storage.deleteStagedFiles(stagedIds).catch((cleanupErr) => {
+            console.warn('Staged cleanup warning:', cleanupErr.message);
+          });
         }
 
         return res.json({
