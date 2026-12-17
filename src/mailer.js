@@ -1,3 +1,4 @@
+const fsp = require('node:fs/promises');
 const path = require('node:path');
 const nodemailer = require('nodemailer');
 
@@ -8,6 +9,16 @@ const BLOCKED_ATTACHMENT_EXTS = new Set([
   '.bat', '.cmd', '.com', '.cpl', '.dll', '.exe', '.hta', '.jar',
   '.js', '.jse', '.msi', '.msp', '.pif', '.ps1', '.reg', '.scr',
   '.sh', '.vb', '.vbe', '.vbs', '.wsf', '.wsh',
+]);
+
+const SMTP_NETWORK_ERROR_CODES = new Set([
+  'ECONNECTION',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'ESOCKET',
+  'ETIMEDOUT',
 ]);
 
 const LOCAL_PART_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
@@ -105,6 +116,20 @@ function parseRecipients(input) {
   return { valid, invalid };
 }
 
+/**
+ * Parses MAIL_FROM values like '"OxySend" <user@example.com>' or 'user@example.com'.
+ */
+function parseFromAddress(rawFrom) {
+  const value = String(rawFrom || '').trim() || '"OxySend" <noreply@oxysend.local>';
+  const angleMatch = value.match(/^(.*)<([^<>]+)>$/);
+  if (angleMatch) {
+    const rawName = angleMatch[1].trim().replace(/^["']|["']$/g, '').trim();
+    const email = angleMatch[2].trim();
+    return rawName ? { name: rawName, email } : { email };
+  }
+  return { email: value };
+}
+
 function hasBlockedAttachmentExt(files) {
   if (!Array.isArray(files)) return false;
   return files.some((file) => {
@@ -134,6 +159,19 @@ function hasSmtpConfig() {
     process.env.SMTP_USER &&
     process.env.SMTP_PASS
   );
+}
+
+function hasBrevoApiConfig() {
+  return Boolean(process.env.BREVO_API_KEY && process.env.BREVO_API_KEY.trim());
+}
+
+function getDeliveryMode() {
+  if (process.env.MAIL_TRANSPORT === 'brevo-api' && hasBrevoApiConfig()) {
+    return 'brevo-api';
+  }
+  if (hasSmtpConfig()) return 'smtp';
+  if (hasBrevoApiConfig()) return 'brevo-api';
+  return 'preview';
 }
 
 async function resolveTransporter() {
@@ -172,7 +210,7 @@ async function resolveTransporter() {
 
 async function verifySmtpConnection() {
   if (!hasSmtpConfig()) {
-    return { configured: false, ok: true, mode: 'preview' };
+    return { configured: hasBrevoApiConfig(), ok: true, mode: getDeliveryMode() };
   }
   const { transporter } = await resolveTransporter();
   await transporter.verify();
@@ -241,13 +279,94 @@ function buildEmailContent({ subject, message, files, downloadUrl = null, expire
   };
 }
 
+async function sendViaBrevoApi(
+  { recipients, content, files, downloadUrl, fromAddress },
+  options = {}
+) {
+  const apiKey = (options.brevoApiKey || process.env.BREVO_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('BREVO_API_KEY is not configured.');
+  }
+
+  const endpoint = options.brevoEndpoint || 'https://api.brevo.com/v3/smtp/email';
+  const fetchImpl = options.fetchImpl || fetch;
+  const sender = parseFromAddress(fromAddress);
+
+  const payload = {
+    sender,
+    to: recipients.map((email) => ({ email })),
+    subject: content.subject,
+    htmlContent: content.html,
+    textContent: content.text,
+  };
+
+  if (!downloadUrl && Array.isArray(files) && files.length > 0) {
+    const attachments = [];
+    for (const file of files) {
+      const buffer = file.buffer
+        ? file.buffer
+        : await fsp.readFile(file.path);
+      attachments.push({
+        name: file.originalname,
+        content: buffer.toString('base64'),
+      });
+    }
+    payload.attachment = attachments;
+  }
+
+  const response = await fetchImpl(endpoint, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'api-key': apiKey,
+    },
+    body: JSON.stringify(payload),
+    signal: options.signal || AbortSignal.timeout(20000),
+  });
+
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(body.message || `Brevo API error (${response.status})`);
+    err.code = 'BREVO_API_ERROR';
+    err.statusCode = response.status;
+    throw err;
+  }
+
+  return {
+    messageId: body.messageId || null,
+    mode: 'brevo-api',
+    previewUrl: null,
+  };
+}
+
 function formatMailerError(err) {
+  if (err?.code === 'BREVO_API_ERROR') {
+    if (err.statusCode === 401 || err.statusCode === 403) {
+      return 'Brevo API authentication failed. Check BREVO_API_KEY.';
+    }
+    if (err.statusCode === 413) {
+      return 'Brevo rejected the email attachment size.';
+    }
+    if (err.statusCode === 429) {
+      return 'Brevo API rate limit reached. Please wait a moment and try again.';
+    }
+    if (err.statusCode === 400) {
+      return 'Brevo rejected the sender or recipient email configuration.';
+    }
+    return 'Brevo API could not deliver the email. Please try again.';
+  }
+
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+    return 'Timed out connecting to the mail provider. Please try again.';
+  }
+
   const code = err?.code || '';
   const responseCode = err?.responseCode;
   if (code === 'EAUTH' || responseCode === 535) {
     return 'SMTP authentication failed. Check SMTP_USER and SMTP_PASS.';
   }
-  if (code === 'ECONNECTION' || code === 'ETIMEDOUT' || code === 'ENOTFOUND') {
+  if (SMTP_NETWORK_ERROR_CODES.has(code)) {
     return 'Could not connect to the SMTP server. Check SMTP_HOST and SMTP_PORT.';
   }
   if (responseCode === 552) {
@@ -256,7 +375,7 @@ function formatMailerError(err) {
   if (responseCode === 550 || responseCode === 553 || responseCode === 554) {
     return 'The mail provider rejected the sender or recipient address.';
   }
-  return 'Could not deliver the email. Check your SMTP settings and try again.';
+  return 'Could not deliver the email. Check your mail provider settings and try again.';
 }
 
 async function sendEmail(
@@ -268,12 +387,25 @@ async function sendEmail(
     throw new Error('No valid recipients provided.');
   }
 
+  const content = buildEmailContent({ subject, message, files, downloadUrl, expiresAt });
+  const fromAddress = process.env.MAIL_FROM || '"OxySend" <noreply@oxysend.local>';
+
+  const preferBrevoApi =
+    !options.transporter &&
+    (options.preferBrevoApi ||
+      (process.env.MAIL_TRANSPORT === 'brevo-api' && hasBrevoApiConfig()) ||
+      (!hasSmtpConfig() && (hasBrevoApiConfig() || Boolean(options.brevoApiKey))));
+
+  if (preferBrevoApi) {
+    return sendViaBrevoApi(
+      { recipients, content, files, downloadUrl, fromAddress },
+      options
+    );
+  }
+
   const { transporter, mode } = options.transporter
     ? { transporter: options.transporter, mode: options.mode || 'custom' }
     : await resolveTransporter();
-
-  const content = buildEmailContent({ subject, message, files, downloadUrl, expiresAt });
-  const fromAddress = process.env.MAIL_FROM || '"OxySend" <noreply@oxysend.local>';
 
   const mailOptions = {
     from: fromAddress,
@@ -291,23 +423,40 @@ async function sendEmail(
     }));
   }
 
-  const info = await transporter.sendMail(mailOptions);
-  const previewUrl = mode === 'preview' ? nodemailer.getTestMessageUrl(info) || null : null;
+  try {
+    const info = await transporter.sendMail(mailOptions);
+    const previewUrl = mode === 'preview' ? nodemailer.getTestMessageUrl(info) || null : null;
 
-  return {
-    messageId: info.messageId,
-    mode,
-    previewUrl,
-  };
+    return {
+      messageId: info.messageId,
+      mode,
+      previewUrl,
+    };
+  } catch (err) {
+    const canFallbackToApi =
+      SMTP_NETWORK_ERROR_CODES.has(err?.code) &&
+      (hasBrevoApiConfig() || Boolean(options.brevoApiKey));
+
+    if (canFallbackToApi) {
+      return sendViaBrevoApi(
+        { recipients, content, files, downloadUrl, fromAddress },
+        options
+      );
+    }
+    throw err;
+  }
 }
 
 module.exports = {
   isValidEmail,
   parseRecipients,
+  parseFromAddress,
   hasBlockedAttachmentExt,
   escapeHtml,
   formatBytes,
   hasSmtpConfig,
+  hasBrevoApiConfig,
+  getDeliveryMode,
   verifySmtpConnection,
   buildEmailContent,
   formatMailerError,

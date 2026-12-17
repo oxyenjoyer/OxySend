@@ -10,6 +10,7 @@ const {
   parseRecipients,
   hasBlockedAttachmentExt,
   hasSmtpConfig,
+  getDeliveryMode,
   verifySmtpConnection,
   formatMailerError,
   sendEmail,
@@ -32,8 +33,8 @@ function readNonNegativeNumber(envName, fallback) {
 }
 
 function getBaseUrl(req) {
-  if (process.env.BASE_URL) {
-    return process.env.BASE_URL.replace(/\/+$/, '');
+  if (process.env.BASE_URL && /^https?:\/\//i.test(process.env.BASE_URL.trim())) {
+    return process.env.BASE_URL.trim().replace(/\/+$/, '');
   }
   const host = req.get('host');
   return `${req.protocol}://${host}`;
@@ -136,7 +137,7 @@ function createApp(options = {}) {
   app.get('/api/config', (_req, res) => {
     res.json({
       ok: true,
-      mode: hasSmtpConfig() ? 'smtp' : 'preview',
+      mode: getDeliveryMode(),
       maxTotalMb,
       directAttachMb,
       linkTtlHours,
@@ -153,7 +154,7 @@ function createApp(options = {}) {
       ]);
       res.json({
         ok: true,
-        mode: hasSmtpConfig() ? 'smtp' : 'preview',
+        mode: getDeliveryMode(),
         storageUsedMb: Number((usedBytes / (1024 * 1024)).toFixed(2)),
         maxStorageMb,
         dailyEmailLimit: quotaStatus.limit,
@@ -600,9 +601,16 @@ if (require.main === module) {
   }, 30 * 60 * 1000);
   cleanupInterval.unref();
 
-  app.listen(port, async () => {
-    const mode = hasSmtpConfig() ? 'SMTP configured' : 'Test preview mode (Ethereal)';
-    console.log(`OxySend running at http://localhost:${port} [${mode}]`);
+  const server = app.listen(port, async () => {
+    const mode = getDeliveryMode();
+    const label =
+      mode === 'smtp'
+        ? 'SMTP configured'
+        : mode === 'brevo-api'
+          ? 'Brevo HTTPS API configured'
+          : 'Test preview mode (Ethereal)';
+
+    console.log(`OxySend running at http://localhost:${port} [${label}]`);
     if (hasSmtpConfig()) {
       try {
         await verifySmtpConnection();
@@ -612,6 +620,18 @@ if (require.main === module) {
       }
     }
   });
+
+  function shutdown(signal) {
+    console.log(`Received ${signal}, shutting down OxySend...`);
+    clearInterval(cleanupInterval);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  }
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 module.exports = { createApp, MAX_FILES, MAX_RECIPIENTS };

@@ -1,0 +1,7 @@
+node_modules/
+.env
+.git/
+storage/
+tests/
+*.log
+.DS_Store

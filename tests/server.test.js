@@ -9,9 +9,13 @@ const { createApp } = require('../server');
 const {
   isValidEmail,
   parseRecipients,
+  parseFromAddress,
   hasBlockedAttachmentExt,
   escapeHtml,
+  getDeliveryMode,
   buildEmailContent,
+  formatMailerError,
+  sendEmail,
 } = require('../src/mailer');
 
 async function startTestServer(options = {}) {
@@ -650,5 +654,215 @@ test('Edge cases: malformed JSON, invalid tokens, ZIP name collisions, and daily
     assert.equal(healthAfterRollover.dailyEmailRemaining, 1);
   } finally {
     await ctx.close();
+  }
+});
+
+test('parseFromAddress handles quoted names, plain emails, and fallback', () => {
+  assert.deepEqual(parseFromAddress('"OxySend" <send@example.com>'), {
+    name: 'OxySend',
+    email: 'send@example.com',
+  });
+  assert.deepEqual(parseFromAddress('Team Mail <team@sub.example.co.uk>'), {
+    name: 'Team Mail',
+    email: 'team@sub.example.co.uk',
+  });
+  assert.deepEqual(parseFromAddress('<only@example.com>'), {
+    email: 'only@example.com',
+  });
+  assert.deepEqual(parseFromAddress('plain@example.com'), {
+    email: 'plain@example.com',
+  });
+  assert.deepEqual(parseFromAddress(''), {
+    name: 'OxySend',
+    email: 'noreply@oxysend.local',
+  });
+});
+
+test('sendEmail delivers attachments and download links via Brevo HTTPS API', async () => {
+  const prevFrom = process.env.MAIL_FROM;
+  process.env.MAIL_FROM = '"OxySend" <verified@example.com>';
+  const requests = [];
+
+  try {
+    const fakeFetch = async (url, init) => {
+      requests.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ messageId: '<brevo-api-1@brevo>' }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    // 1. Direct attachment via Brevo API
+    const attResult = await sendEmail(
+      {
+        to: ['a@company.io', 'b@dept.edu'],
+        subject: 'Specs',
+        message: 'Attached.',
+        files: [{ originalname: 'hello.txt', size: 5, buffer: Buffer.from('hello') }],
+      },
+      {
+        preferBrevoApi: true,
+        brevoApiKey: 'xkeysib-test-key',
+        fetchImpl: fakeFetch,
+      }
+    );
+
+    assert.equal(attResult.mode, 'brevo-api');
+    assert.equal(attResult.messageId, '<brevo-api-1@brevo>');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, 'https://api.brevo.com/v3/smtp/email');
+    assert.equal(requests[0].headers['api-key'], 'xkeysib-test-key');
+    assert.deepEqual(requests[0].body.sender, { name: 'OxySend', email: 'verified@example.com' });
+    assert.deepEqual(requests[0].body.to, [{ email: 'a@company.io' }, { email: 'b@dept.edu' }]);
+    assert.deepEqual(requests[0].body.attachment, [
+      { name: 'hello.txt', content: Buffer.from('hello').toString('base64') },
+    ]);
+
+    // 2. Download link via Brevo API omits attachment array
+    await sendEmail(
+      {
+        to: ['a@company.io'],
+        subject: 'Big file',
+        message: '',
+        files: [{ originalname: 'big.zip', size: 5000, buffer: Buffer.from('z') }],
+        downloadUrl: 'https://oxysend.example/d/abc',
+        expiresAt: Date.now() + 3600_000,
+      },
+      {
+        preferBrevoApi: true,
+        brevoApiKey: 'xkeysib-test-key',
+        fetchImpl: fakeFetch,
+      }
+    );
+
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].body.attachment, undefined);
+    assert.ok(requests[1].body.htmlContent.includes('https://oxysend.example/d/abc'));
+  } finally {
+    if (prevFrom === undefined) delete process.env.MAIL_FROM;
+    else process.env.MAIL_FROM = prevFrom;
+  }
+});
+
+test('sendEmail falls back from SMTP to Brevo API on network/port block, but not on EAUTH', async () => {
+  let apiCalls = 0;
+  const fakeFetch = async () => {
+    apiCalls += 1;
+    return new Response(JSON.stringify({ messageId: '<fallback-ok>' }), { status: 201 });
+  };
+
+  // Network error (port 587 blocked) -> falls back to Brevo API
+  const blockedTransporter = {
+    async sendMail() {
+      const err = new Error('connect ECONNREFUSED');
+      err.code = 'ECONNREFUSED';
+      throw err;
+    },
+  };
+
+  const fallbackRes = await sendEmail(
+    {
+      to: ['user@example.com'],
+      subject: 'Fallback test',
+      message: 'Hi',
+      files: [{ originalname: 'a.txt', size: 1, buffer: Buffer.from('a') }],
+    },
+    {
+      transporter: blockedTransporter,
+      mode: 'smtp',
+      brevoApiKey: 'xkeysib-fallback',
+      fetchImpl: fakeFetch,
+    }
+  );
+  assert.equal(fallbackRes.mode, 'brevo-api');
+  assert.equal(apiCalls, 1);
+
+  // Auth error (EAUTH 535) -> must surface auth failure without masking via fallback
+  const badAuthTransporter = {
+    async sendMail() {
+      const err = new Error('Invalid login');
+      err.code = 'EAUTH';
+      err.responseCode = 535;
+      throw err;
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      sendEmail(
+        {
+          to: ['user@example.com'],
+          subject: 'Auth test',
+          message: 'Hi',
+          files: [{ originalname: 'a.txt', size: 1, buffer: Buffer.from('a') }],
+        },
+        {
+          transporter: badAuthTransporter,
+          mode: 'smtp',
+          brevoApiKey: 'xkeysib-fallback',
+          fetchImpl: fakeFetch,
+        }
+      ),
+    (err) => err.code === 'EAUTH'
+  );
+  assert.equal(apiCalls, 1);
+});
+
+test('Brevo API error mapping, getDeliveryMode, and BASE_URL edge cases', async () => {
+  const api401 = Object.assign(new Error('Unauthorized'), { code: 'BREVO_API_ERROR', statusCode: 401 });
+  const api413 = Object.assign(new Error('Too large'), { code: 'BREVO_API_ERROR', statusCode: 413 });
+  const api429 = Object.assign(new Error('Rate limit'), { code: 'BREVO_API_ERROR', statusCode: 429 });
+  const timeoutErr = Object.assign(new Error('Aborted'), { name: 'TimeoutError' });
+
+  assert.ok(formatMailerError(api401).includes('BREVO_API_KEY'));
+  assert.ok(formatMailerError(api413).includes('attachment size'));
+  assert.ok(formatMailerError(api429).includes('rate limit'));
+  assert.ok(formatMailerError(timeoutErr).includes('Timed out'));
+
+  const envBackup = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
+    MAIL_TRANSPORT: process.env.MAIL_TRANSPORT,
+    BASE_URL: process.env.BASE_URL,
+  };
+
+  try {
+    delete process.env.SMTP_HOST;
+    delete process.env.SMTP_USER;
+    delete process.env.SMTP_PASS;
+    delete process.env.MAIL_TRANSPORT;
+    process.env.BREVO_API_KEY = 'xkeysib-mode-check';
+    process.env.BASE_URL = '  https://oxysend.example///  ';
+
+    assert.equal(getDeliveryMode(), 'brevo-api');
+
+    const ctx = await startTestServer({
+      directAttachMb: 0.0005,
+      sendEmail: async () => ({ messageId: 'ok', mode: 'brevo-api', previewUrl: null }),
+    });
+
+    try {
+      const cfg = await (await fetch(`${ctx.baseUrl}/api/config`)).json();
+      assert.equal(cfg.mode, 'brevo-api');
+
+      const health = await (await fetch(`${ctx.baseUrl}/api/health`)).json();
+      assert.equal(health.mode, 'brevo-api');
+
+      // BASE_URL trailing slashes and whitespace stripped cleanly
+      const form = new FormData();
+      form.append('to', 'u@example.com');
+      form.append('files', new Blob(['x'.repeat(1000)], { type: 'text/plain' }), 'big.txt');
+      const sendRes = await (await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: form })).json();
+      assert.ok(sendRes.downloadUrl.startsWith('https://oxysend.example/d/'));
+    } finally {
+      await ctx.close();
+    }
+  } finally {
+    for (const [key, val] of Object.entries(envBackup)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
   }
 });

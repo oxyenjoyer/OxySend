@@ -39,7 +39,7 @@ DAILY_EMAIL_LIMIT=250
 MAX_STORAGE_MB=4096
 ```
 
-When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). Health monitoring is available at `GET /api/health`.
+When deploying publicly, set `BASE_URL=https://your-public-url` (and `TRUST_PROXY=true` if behind a reverse proxy like Render, Railway, or Nginx). If your cloud host blocks outbound SMTP port `587`, add `BREVO_API_KEY` (a Brevo v3 API key from **SMTP & API -> API Keys**) and OxySend will automatically use or fall back to Brevo's HTTPS API. Health monitoring is available at `GET /api/health`, and a production `Dockerfile` is included.
 
 ## Before deploying publicly (Storage reminder)
 
