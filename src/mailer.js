@@ -224,7 +224,7 @@ function buildEmailContent({ subject, message, files, downloadUrl = null, expire
     .join('');
 
   const html = `
-    <div style="font-family:Consolas,'Courier New',monospace;font-size:14px;line-height:1.55;">
+    <div style="font-size:14px;line-height:1.55;">
       ${safeMessageHtml}
       ${downloadHtml}
       <div style="margin:0 0 6px;font-weight:700;">Files (${files.length}):</div>

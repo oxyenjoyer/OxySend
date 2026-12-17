@@ -6,7 +6,8 @@ const path = require('node:path');
 const TOKEN_RE = /^[a-f0-9]{32}$/;
 
 function sanitizeFilename(name) {
-  const base = path.basename(String(name || 'file')).replace(/[\r\n\0]/g, '');
+  const leaf = String(name || 'file').split(/[/\\]/).pop() || 'file';
+  const base = leaf.replace(/[\r\n\0]/g, '');
   const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_');
   return cleaned || 'file';
 }
@@ -187,9 +188,13 @@ function createStorage(baseDir) {
       }
 
       const totalBytes = savedFiles.reduce((sum, f) => sum + f.size, 0);
+      const cleanSubject = String(subject || '')
+        .replace(/[\r\n]+/g, ' ')
+        .trim()
+        .slice(0, 200);
       const meta = {
         token,
-        subject: (subject || '').trim() || 'Files sent via OxySend',
+        subject: cleanSubject || 'Files sent via OxySend',
         createdAt,
         expiresAt,
         totalBytes,

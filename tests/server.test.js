@@ -30,6 +30,7 @@ async function startTestServer(options = {}) {
         server,
         storageDir,
         storage: app.locals.storage,
+        quota: app.locals.quota,
         baseUrl: `http://127.0.0.1:${port}`,
         async close() {
           await new Promise((done) => server.close(done));
@@ -488,6 +489,165 @@ test('Retry safety preserves staged files when link-email delivery fails and ded
     const dlRes = await fetch(`${ctx.baseUrl}${retryBody.downloadUrl.replace(ctx.baseUrl, '')}/files/1`);
     assert.equal(dlRes.status, 200);
     assert.equal(await dlRes.text(), 'z'.repeat(1200));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Boundary values: email lengths, domain labels, and TLD rules', () => {
+  const local64 = 'a'.repeat(64);
+  const local65 = 'a'.repeat(65);
+  const label63 = 'b'.repeat(63);
+  const label64 = 'b'.repeat(64);
+
+  assert.equal(isValidEmail(`${local64}@example.com`), true);
+  assert.equal(isValidEmail(`${local65}@example.com`), false);
+  assert.equal(isValidEmail(`u@${label63}.com`), true);
+  assert.equal(isValidEmail(`u@${label64}.com`), false);
+
+  // 254 total chars valid vs 255 invalid (64 + 1 + 63 + 1 + 63 + 1 + 57 + 4 = 254)
+  const domain189 = `${label63}.${label63}.${'c'.repeat(57)}.com`;
+  assert.equal(`${local64}@${domain189}`.length, 254);
+  assert.equal(isValidEmail(`${local64}@${domain189}`), true);
+  assert.equal(isValidEmail(`${local64}@${domain189}x`), false);
+
+  assert.equal(isValidEmail('a@b.io'), true);
+  assert.equal(isValidEmail('a@b.c'), false);
+  assert.equal(isValidEmail('a@123.456'), false);
+  assert.equal(isValidEmail('a@-bad.com'), false);
+  assert.equal(isValidEmail('a@bad-.com'), false);
+});
+
+test('Boundary values: recipient count limit, case deduplication, and file count limit', async () => {
+  const ctx = await startTestServer({
+    maxRecipients: 3,
+    maxFiles: 2,
+    sendEmail: async () => ({ messageId: 'ok', mode: 'smtp', previewUrl: null }),
+  });
+
+  try {
+    // 4 inputs with 1 case-duplicate deduplicate to 3 (exact maxRecipients boundary -> passes)
+    const exactForm = new FormData();
+    exactForm.append('to', 'A@x.io, b@y.io, c@z.io, a@x.io');
+    exactForm.append('files', new Blob(['1'], { type: 'text/plain' }), 'f1.txt');
+    exactForm.append('files', new Blob(['2'], { type: 'text/plain' }), 'f2.txt');
+    const okRes = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: exactForm });
+    assert.equal(okRes.status, 200);
+
+    // 4 unique recipients exceeds maxRecipients=3 -> 400
+    const overRecipForm = new FormData();
+    overRecipForm.append('to', 'a@x.io, b@y.io, c@z.io, d@w.io');
+    overRecipForm.append('files', new Blob(['1'], { type: 'text/plain' }), 'f1.txt');
+    const overRecipRes = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: overRecipForm });
+    assert.equal(overRecipRes.status, 400);
+
+    // 3 files exceeds maxFiles=2 -> 400 and temp files cleaned
+    const overFilesForm = new FormData();
+    overFilesForm.append('to', 'a@x.io');
+    overFilesForm.append('files', new Blob(['1'], { type: 'text/plain' }), 'f1.txt');
+    overFilesForm.append('files', new Blob(['2'], { type: 'text/plain' }), 'f2.txt');
+    overFilesForm.append('files', new Blob(['3'], { type: 'text/plain' }), 'f3.txt');
+    const overFilesRes = await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: overFilesForm });
+    assert.equal(overFilesRes.status, 400);
+
+    const tmpLeftover = await fsp.readdir(ctx.storage.tmpDir);
+    assert.equal(tmpLeftover.length, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Boundary values: directAttachMb exact threshold, +1 byte link switch, 0-byte file, and blocked extensions', async () => {
+  const exactBytes = 1024;
+  const thresholdMb = exactBytes / (1024 * 1024);
+  const ctx = await startTestServer({
+    maxTotalMb: 1,
+    directAttachMb: thresholdMb,
+    sendEmail: async () => ({ messageId: 'ok', mode: 'smtp', previewUrl: null }),
+  });
+
+  try {
+    // 0-byte file -> direct attachment
+    const emptyForm = new FormData();
+    emptyForm.append('to', 'u@example.com');
+    emptyForm.append('files', new Blob([], { type: 'text/plain' }), 'empty.txt');
+    const emptyRes = await (await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: emptyForm })).json();
+    assert.equal(emptyRes.deliveryType, 'attachment');
+    assert.equal(emptyRes.totalBytes, 0);
+
+    // Exact 1024 bytes -> direct attachment
+    const atLimitForm = new FormData();
+    atLimitForm.append('to', 'u@example.com');
+    atLimitForm.append('files', new Blob(['a'.repeat(1024)], { type: 'text/plain' }), 'exact.txt');
+    const atLimitRes = await (await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: atLimitForm })).json();
+    assert.equal(atLimitRes.deliveryType, 'attachment');
+
+    // 1025 bytes (boundary + 1) -> switches to download link
+    const overLimitForm = new FormData();
+    overLimitForm.append('to', 'u@example.com');
+    overLimitForm.append('files', new Blob(['a'.repeat(1025)], { type: 'text/plain' }), 'over.txt');
+    const overLimitRes = await (await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: overLimitForm })).json();
+    assert.equal(overLimitRes.deliveryType, 'link');
+
+    // Tiny 10-byte .js file -> blocked attachment ext switches to download link
+    const blockedExtForm = new FormData();
+    blockedExtForm.append('to', 'u@example.com');
+    blockedExtForm.append('files', new Blob(['console.log(1)'], { type: 'text/javascript' }), 'script.js');
+    const blockedRes = await (await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: blockedExtForm })).json();
+    assert.equal(blockedRes.deliveryType, 'link');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Edge cases: malformed JSON, invalid tokens, ZIP name collisions, and daily quota UTC day rollover', async () => {
+  const ctx = await startTestServer({
+    maxTotalMb: 1,
+    directAttachMb: 0.0005,
+    dailyEmailLimit: 1,
+    sendEmail: async () => ({ messageId: 'ok', mode: 'smtp', previewUrl: null }),
+  });
+
+  try {
+    // 1. Malformed JSON returns 400 JSON error (not HTML stack trace)
+    const badJsonRes = await fetch(`${ctx.baseUrl}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+    const badJsonBody = await badJsonRes.json();
+    assert.equal(badJsonBody.error, 'Invalid JSON request body.');
+
+    // 2. Invalid/traversal tokens return 404 safely
+    assert.equal((await fetch(`${ctx.baseUrl}/api/batches/not-a-valid-token`)).status, 404);
+    assert.equal((await fetch(`${ctx.baseUrl}/d/not-a-valid-token/zip`)).status, 404);
+    assert.equal((await fetch(`${ctx.baseUrl}/d/0123456789abcdef0123456789abcdef/files/1`)).status, 404);
+
+    // 3. ZIP filename collision edge case: notes (1).txt + notes.txt + notes.txt
+    const zipForm = new FormData();
+    zipForm.append('to', 'user@example.com');
+    zipForm.append('subject', 'Multi\r\nLine\r\nTitle');
+    zipForm.append('files', new Blob(['a'.repeat(300)], { type: 'text/plain' }), 'notes (1).txt');
+    zipForm.append('files', new Blob(['b'.repeat(300)], { type: 'text/plain' }), 'notes.txt');
+    zipForm.append('files', new Blob(['c'.repeat(300)], { type: 'text/plain' }), 'notes.txt');
+    const sendBody = await (await fetch(`${ctx.baseUrl}/api/send`, { method: 'POST', body: zipForm })).json();
+    assert.equal(sendBody.deliveryType, 'link');
+    const token = sendBody.downloadUrl.split('/d/')[1];
+    const zipRes = await fetch(`${ctx.baseUrl}/d/${token}/zip`);
+    assert.equal(zipRes.status, 200);
+
+    // 4. Quota is now 0 remaining; simulate UTC day rollover by writing old date into quota.json
+    const healthNow = await (await fetch(`${ctx.baseUrl}/api/health`)).json();
+    assert.equal(healthNow.dailyEmailRemaining, 0);
+
+    await fsp.writeFile(
+      ctx.quota.filePath,
+      JSON.stringify({ day: '2020-01-01', count: 999 }),
+      'utf8'
+    );
+    const healthAfterRollover = await (await fetch(`${ctx.baseUrl}/api/health`)).json();
+    assert.equal(healthAfterRollover.dailyEmailRemaining, 1);
   } finally {
     await ctx.close();
   }

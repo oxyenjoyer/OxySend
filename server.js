@@ -125,6 +125,12 @@ function createApp(options = {}) {
   });
 
   app.use(express.json({ limit: '512kb' }));
+  app.use((err, _req, res, next) => {
+    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+      return res.status(400).json({ error: 'Invalid JSON request body.' });
+    }
+    return next(err);
+  });
   app.use(express.static(path.join(__dirname, 'public')));
 
   app.get('/api/config', (_req, res) => {
@@ -239,8 +245,12 @@ function createApp(options = {}) {
 
     try {
       const { valid: recipients, invalid: invalidEmails } = parseRecipients(req.body?.to);
-      const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
-      const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      const subject =
+        typeof req.body?.subject === 'string'
+          ? req.body.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 200)
+          : '';
+      const message =
+        typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 20000) : '';
 
       if (invalidEmails.length > 0) {
         if (isMultipart) await storage.removeTempFiles(multipartFiles);
@@ -508,18 +518,21 @@ function createApp(options = {}) {
 
       archive.pipe(res);
 
-      const usedNames = new Map();
+      const usedZipNames = new Set();
       for (const file of batch.files) {
         const filePath = storage.resolveBatchFilePath(batch.token, file.storedName);
         if (!filePath) continue;
 
-        const baseName = path.basename(file.originalname || 'file');
-        const count = usedNames.get(baseName) || 0;
-        usedNames.set(baseName, count + 1);
-        const zipEntryName =
-          count === 0
-            ? baseName
-            : `${path.basename(baseName, path.extname(baseName))} (${count})${path.extname(baseName)}`;
+        const leafName = String(file.originalname || 'file').split(/[/\\]/).pop() || 'file';
+        const ext = path.extname(leafName);
+        const stem = path.basename(leafName, ext) || 'file';
+        let zipEntryName = leafName;
+        let suffix = 1;
+        while (usedZipNames.has(zipEntryName.toLowerCase())) {
+          zipEntryName = `${stem} (${suffix})${ext}`;
+          suffix += 1;
+        }
+        usedZipNames.add(zipEntryName.toLowerCase());
 
         archive.file(filePath, { name: zipEntryName });
       }

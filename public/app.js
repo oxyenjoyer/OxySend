@@ -139,10 +139,11 @@ function addRecipientsFromText(rawText) {
     .map((item) => item.trim())
     .filter(Boolean);
 
-  if (tokens.length === 0) return { added: 0, invalid: [] };
+  if (tokens.length === 0) return { added: 0, invalid: [], overLimit: false };
 
   const invalid = [];
   let added = 0;
+  let overLimit = false;
 
   for (const token of tokens) {
     if (!isValidEmail(token)) {
@@ -153,6 +154,7 @@ function addRecipientsFromText(rawText) {
     if (exists) continue;
 
     if (recipients.length >= maxRecipients) {
+      overLimit = true;
       showError(`You can send to at most ${maxRecipients} recipients per email.`);
       break;
     }
@@ -161,17 +163,21 @@ function addRecipientsFromText(rawText) {
   }
 
   renderRecipients();
-  return { added, invalid };
+  return { added, invalid, overLimit };
 }
 
 function commitPendingRecipientInput() {
   const pending = toEmailInput.value.trim();
   if (!pending) return true;
 
-  const { invalid } = addRecipientsFromText(pending);
+  const { invalid, overLimit } = addRecipientsFromText(pending);
   if (invalid.length > 0) {
     showError(`Invalid email address: ${invalid.join(', ')}`);
     toEmailInput.value = invalid.join(', ');
+    return false;
+  }
+
+  if (overLimit) {
     return false;
   }
 
