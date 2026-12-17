@@ -420,6 +420,13 @@ function createApp(options = {}) {
       if (err && err.code === 'STAGED_NOT_FOUND') {
         return res.status(400).json({ error: err.message });
       }
+      if (err && (err.$metadata || err.Code)) {
+        console.error('Cloud storage error during send:', err);
+        const msg = /cap exceeded/i.test(err.message || '')
+          ? 'Cloud storage daily transaction cap reached. Please try again after 00:00 UTC.'
+          : 'Could not prepare files in cloud storage. Please try again.';
+        return res.status(503).json({ error: msg });
+      }
       console.error('Failed to send email:', err);
       return res.status(502).json({
         error: formatMailerError(err),
@@ -634,7 +641,7 @@ if (require.main === module) {
     const label = modeLabels[mode] || modeLabels.preview;
 
     console.log(`OxySend running at http://localhost:${port} [${label} | storage: ${storage.driver}]`);
-    if (hasSmtpConfig()) {
+    if (mode === 'smtp' && hasSmtpConfig()) {
       try {
         await verifySmtpConnection();
         console.log('SMTP connection verified.');
