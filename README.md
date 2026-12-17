@@ -1,10 +1,17 @@
 ```text
-   ___             _  _    ___                       _   
-  / _ \   __ __   | || |  / __|    ___    _ _     __| |  
- | (_) |  \ \ /    \_, |  \__ \   / -_)  | ' \   / _` |  
-  \___/   /_\_\   _|__/   |___/   \___|  |_||_|  \__,_|  
-_|"""""|_|"""""|_| """"|_|"""""|_|"""""|_|"""""|_|"""""| 
-"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-'"`-0-0-' 
+                                                                    ___  
+                                                                   (   ) 
+  .--.    ___  ___   ___  ___      .--.      .--.    ___ .-.     .-.| |  
+ /    \  (   )(   ) (   )(   )   /  _  \    /    \  (   )   \   /   \ |  
+|  .-. ;  | |  | |   | |  | |   . .' `. ;  |  .-. ;  |  .-. .  |  .-. |  
+| |  | |   \ `' /    | |  | |   | '   | |  |  | | |  | |  | |  | |  | |  
+| |  | |   / ,. \    | '  | |   _\_`.(___) |  |/  |  | |  | |  | |  | |  
+| |  | |  ' .  ; .   '  `-' |  (   ). '.   |  ' _.'  | |  | |  | |  | |  
+| '  | |  | |  | |    `.__. |   | |  `\ |  |  .'.-.  | |  | |  | '  | |  
+'  `-' /  | |  | |    ___ | |   ; '._,' '  '  `-' /  | |  | |  ' `-'  /  
+ `.__.'  (___)(___)  (   )' |    '.___.'    `.__.'  (___)(___)  `.__,'   
+                      ; `-' '                                            
+                       .__.'                                             
 ```
 ![Node.js](https://img.shields.io/badge/Node.js-24-000000?style=flat&logo=nodedotjs&logoColor=white)
 ![Auth](https://img.shields.io/badge/Login-Not%20Required-ffffff?style=flat)
@@ -13,7 +20,7 @@ _|"""""|_|"""""|_| """"|_|"""""|_|"""""|_|"""""|_|"""""|
 
 Send files to any email address with zero login required.
 
----
+
 
 ## Overview
 
@@ -23,7 +30,6 @@ OxySend opens straight to three fields:
 2. **Title & message** — optional subject and note.
 3. **Files to send** — drag-and-drop or browse up to 20 files (`500 MB` total) with immediate per-file upload progress bars so clicking **Send email** dispatches right away.
 
----
 
 ## How Delivery Works
 
@@ -38,7 +44,7 @@ OxySend supports three delivery transports in `src/mailer.js`:
 3. **Gmail SMTP Fallback** (`GMAIL_USER`, `GMAIL_APP_PASS`) — automatically catches Brevo API errors (`401`/`403`, `429`, `5xx`, or timeouts).
 4. **Ethereal Test Preview** — enabled automatically when no mail credentials are configured.
 
----
+
 
 ## Getting Started (Local)
 
@@ -108,27 +114,7 @@ docker build -t oxysend .
 docker run -p 3000:3000 --env-file .env oxysend
 ```
 
----
 
-## API Endpoints
-
-```text
-GET    /api/config                Active mode, storage driver, and upload/recipient limits
-GET    /api/health                Health status, storage usage, and remaining daily email quota
-
-POST   /api/uploads               Stage a single file immediately (returns upload id)
-DELETE /api/uploads/:id           Remove a staged file before sending
-
-POST   /api/send                  Send email via JSON { to, subject, message, uploadIds }
-                                  or multipart/form-data { to, subject, message, files }
-
-GET    /api/batches/:token        Batch metadata, expiry timestamp, and file list
-GET    /d/:token                  Recipient download page
-GET    /d/:token/files/:fileId    Download a single file (or 302 presigned redirect on B2/R2)
-GET    /d/:token/zip              Stream all files in a batch as a .zip archive
-```
-
----
 
 ## Tests & Safety Guards
 
